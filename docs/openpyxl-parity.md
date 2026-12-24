@@ -66,3 +66,24 @@ Translator-compatible range/reference translation) and wired it into
    openpyxl on the same 16 files.
 3. Extend the CLI with the write-side operations (new workbook with styles).
 4. Existing-xlsx edits: zip/XML surgical patch, not a model rewrite.
+
+## Phase 1b — xlsx_cache gate metadata
+
+`xlsx_cache.scan_structure` needs the same three maps as openpyxl: formula
+coords, yellow-fill coords, non-black-font coords. The CLI dump now also emits
+the whole style table (`font`, `fill`, number format, alignment, borders).
+
+- `Color` in easyexcel-model now keeps the original source: `argb` or
+  `indexed` or `theme` (previously indexed/theme colours were silently dropped
+  to AUTO by `parse_color`). xlsx `styles.rs` reads `indexed=` / `theme=`.
+- Parity vs `xlsx_cache.scan_structure` on the same 16 .xlsx (after applying
+  openpyxl's own masking: merged non-anchor cells have no openpyxl style and
+  no value):
+  - formula maps: 16/16; one array-formula cell (`ZA-货币资金-天津绿源` 封面!G40)
+    is skipped by Python `isinstance(val, str)` because openpyxl returns an
+    `ArrayFormula` object — not a semantic value mismatch.
+  - yellow fills: 16/16 exact after applying the merged-cell masking above.
+  - non-black fonts: 16/16 exact after using formula-string (not cached value)
+    for the `val not in (None, "")` condition, matching xlsx_cache.
+- `cargo test -p easyexcel-model --lib`: 285 passed;
+  `cargo test -p easyexcel-xlsx --lib`: 532 passed.

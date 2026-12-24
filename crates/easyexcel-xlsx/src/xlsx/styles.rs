@@ -318,6 +318,12 @@ fn parse_color(e: &BytesStart) -> Color {
     {
         return Color::rgb(v);
     }
+    if let Some(indexed) = attr(e, "indexed").and_then(|s| s.trim().parse::<u8>().ok()) {
+        return Color::indexed(indexed);
+    }
+    if let Some(theme) = attr(e, "theme").and_then(|s| s.trim().parse::<u8>().ok()) {
+        return Color::theme(theme);
+    }
     Color::AUTO
 }
 
@@ -588,7 +594,7 @@ fn write_font(s: &mut String, f: &Font) {
         s.push_str("<strike/>");
     }
     let _ = write!(s, r#"<sz val="{}"/>"#, fmt_f64(f.size));
-    if let Some(argb) = f.color.0 {
+    if let Some(argb) = f.color.argb {
         let _ = write!(s, r#"<color rgb="{argb:08X}"/>"#);
     }
     let _ = write!(s, r#"<name val="{}"/>"#, escape(&f.name));
@@ -602,7 +608,7 @@ fn write_fill(s: &mut String, f: &Fill) {
         FillPattern::Solid => "solid",
         FillPattern::Gray125 => "gray125",
     };
-    if let (true, Some(fg)) = (matches!(f.pattern, FillPattern::Solid), f.fg.0) {
+    if let (true, Some(fg)) = (matches!(f.pattern, FillPattern::Solid), f.fg.argb) {
         let _ = write!(
             s,
             r#"<fill><patternFill patternType="solid"><fgColor rgb="{fg:08X}"/></patternFill></fill>"#
@@ -638,7 +644,7 @@ fn write_edge(s: &mut String, tag: &str, edge: &BorderEdge) {
         BorderStyle::Hair => "hair",
     };
     let _ = write!(s, r#"<{tag} style="{style}">"#);
-    if let Some(argb) = edge.color.0 {
+    if let Some(argb) = edge.color.argb {
         let _ = write!(s, r#"<color rgb="{argb:08X}"/>"#);
     }
     let _ = write!(s, "</{tag}>");
@@ -852,7 +858,7 @@ mod tests {
             </styleSheet>"#;
         let styles = parse_styles(xml).unwrap();
         assert_eq!(styles.len(), 1);
-        assert!(styles[0].fill.fg.0.is_some());
+        assert!(styles[0].fill.fg.argb.is_some());
     }
 
     /// 对应 Java：无直接对应对象；Rust 架构扩展。 测试 parse_styles 带有边框。
@@ -932,7 +938,7 @@ mod tests {
         let mut table = StyleTable::default();
         let mut st = CellStyle::default();
         st.fill.pattern = FillPattern::Solid;
-        st.fill.fg = Color(Some(0xFF00FF00));
+        st.fill.fg = Color::rgb(0xFF00FF00);
         let _ = table.intern(st);
         let xml = String::from_utf8(write_styles(&table)).unwrap();
         assert!(xml.contains("solid"));

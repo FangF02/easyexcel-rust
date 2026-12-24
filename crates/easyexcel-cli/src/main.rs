@@ -11,6 +11,7 @@
 use std::path::Path;
 use std::process::ExitCode;
 
+use easyexcel_model::model::styles::{CellStyle, Color, FillPattern};
 use easyexcel_model::model::{Cell, CellValue, Visibility, Workbook};
 use serde_json::{json, Map, Value};
 
@@ -92,6 +93,64 @@ fn cell_json(row: u32, col: u32, cell: &Cell, style: Option<u32>) -> Value {
         }
     }
     Value::Object(obj)
+}
+
+
+fn color_json(c: &Color) -> Value {
+    if let Some(argb) = c.argb {
+        return json!({"type": "rgb", "argb": format!("{argb:08X}")});
+    }
+    if let Some(indexed) = c.indexed {
+        return json!({"type": "indexed", "indexed": indexed});
+    }
+    if let Some(theme) = c.theme {
+        return json!({"type": "theme", "theme": theme});
+    }
+    Value::Null
+}
+
+fn fill_pattern_str(p: FillPattern) -> String {
+    match p {
+        FillPattern::None => "none".into(),
+        FillPattern::Solid => "solid".into(),
+        FillPattern::Gray125 => "gray125".into(),
+        FillPattern::Other(v) => format!("other:{v}"),
+    }
+}
+
+/// Full style definition matching the lookup openpyxl does via `cell.font` /
+/// `cell.fill` / `cell.number_format` / `cell.alignment` / `cell.border`.
+fn style_json(st: &CellStyle) -> Value {
+    let edge = |e: &easyexcel_model::model::styles::BorderEdge| {
+        json!({"style": format!("{:?}", e.style), "color": color_json(&e.color)})
+    };
+    json!({
+        "font": {
+            "name": st.font.name,
+            "size": st.font.size,
+            "bold": st.font.bold,
+            "italic": st.font.italic,
+            "underline": st.font.underline,
+            "strike": st.font.strike,
+            "color": color_json(&st.font.color),
+        },
+        "fill": {
+            "pattern": fill_pattern_str(st.fill.pattern),
+            "fg": color_json(&st.fill.fg),
+            "bg": color_json(&st.fill.bg),
+        },
+        "numberFormat": st.number_format,
+        "numberFormatId": st.number_format_id,
+        "halign": format!("{:?}", st.halign),
+        "valign": format!("{:?}", st.valign),
+        "wrapText": st.wrap_text,
+        "borders": {
+            "left": edge(&st.borders.left),
+            "right": edge(&st.borders.right),
+            "top": edge(&st.borders.top),
+            "bottom": edge(&st.borders.bottom),
+        },
+    })
 }
 
 fn visibility_str(v: Visibility) -> &'static str {
@@ -185,11 +244,12 @@ fn dump_workbook(workbook: &Workbook, path: &str) -> Value {
         })
         .collect();
 
+    let style_table: Vec<Value> = workbook.styles.iter().map(style_json).collect();
     json!({
         "engine": "easyexcel-rust",
         "path": path,
         "sheetCount": workbook.sheets.len(),
-        "styles": {"count": workbook.styles.len()},
+        "styles": {"count": workbook.styles.len(), "table": style_table},
         "definedNames": defined_names,
         "metadata": {
             "title": workbook.metadata.title,

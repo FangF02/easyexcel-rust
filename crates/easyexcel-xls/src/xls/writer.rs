@@ -392,7 +392,7 @@ fn fixed_dimension(
 }
 
 fn color(value: Color) -> Option<Biff8Color> {
-    value.0.map(|argb| Biff8Color::Rgb(argb & 0x00ff_ffff))
+    value.argb.map(|argb| Biff8Color::Rgb(argb & 0x00ff_ffff))
 }
 
 const fn horizontal_alignment(value: HAlign) -> Biff8HorizontalAlignment {
@@ -609,18 +609,18 @@ mod writer_tests {
 
     #[test]
     fn color_none_returns_none() {
-        assert!(color(Color(None)).is_none());
+        assert!(color(Color::AUTO).is_none());
     }
 
     #[test]
     fn color_some_rgb() {
-        let c = color(Color(Some(0xFF123456))).unwrap();
+        let c = color(Color::rgb(0xFF123456)).unwrap();
         assert_eq!(c, Biff8Color::Rgb(0x123456));
     }
 
     #[test]
     fn color_strips_alpha() {
-        let c = color(Color(Some(0xAA_FF_00_00))).unwrap();
+        let c = color(Color::rgb(0xAA_FF_00_00)).unwrap();
         assert_eq!(c, Biff8Color::Rgb(0xFF0000));
     }
 
@@ -910,32 +910,32 @@ mod writer_tests {
                 underline: true,
                 size: 14.0,
                 name: "Arial".to_owned(),
-                color: Color(Some(0xFFFF0000)),
+                color: Color::rgb(0xFFFF0000),
             },
             halign: HAlign::Center,
             valign: VAlign::Top,
             wrap_text: true,
             fill: easyexcel_model::styles::Fill {
                 pattern: FillPattern::Solid,
-                fg: Color(Some(0xFF00FF00)),
-                bg: Color(Some(0xFF0000FF)),
+                fg: Color::rgb(0xFF00FF00),
+                bg: Color::rgb(0xFF0000FF),
             },
             borders: easyexcel_model::styles::Borders {
                 left: easyexcel_model::styles::BorderEdge {
                     style: BorderStyle::Thin,
-                    color: Color(Some(0xFFFF0000)),
+                    color: Color::rgb(0xFFFF0000),
                 },
                 right: easyexcel_model::styles::BorderEdge {
                     style: BorderStyle::Medium,
-                    color: Color(None),
+                    color: Color::AUTO,
                 },
                 top: easyexcel_model::styles::BorderEdge {
                     style: BorderStyle::None,
-                    color: Color(None),
+                    color: Color::AUTO,
                 },
                 bottom: easyexcel_model::styles::BorderEdge {
                     style: BorderStyle::Thick,
-                    color: Color(None),
+                    color: Color::AUTO,
                 },
             },
             number_format: "0.00".to_owned(),
