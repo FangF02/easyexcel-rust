@@ -13,7 +13,10 @@ use std::process::ExitCode;
 
 use easyexcel_model::model::addr::CellAddress;
 use easyexcel_model::model::styles::{CellStyle, Color, FillPattern};
-use easyexcel_model::model::{Cell, CellValue, Visibility, Workbook};
+use easyexcel_model::model::styles::{BorderStyle, Borders, HAlign, VAlign};
+use easyexcel_model::model::{
+    Cell, CellError, CellRange, CellValue, ColInfo, FrozenPanes, RowInfo, Sheet, Visibility, Workbook,
+};
 use easyexcel_xlsx::xlsx::template_xml::TemplateCellValue;
 use easyexcel_xlsx::OoxmlTemplatePackage;
 use serde_json::{json, Map, Value};
@@ -21,10 +24,23 @@ use serde_json::{json, Map, Value};
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.is_empty() {
-        eprintln!("usage: easyexcel-cli xlsx-dump [--pretty] <file.xlsx> | xlsx-rewrite <in.xlsx> <out.xlsx> | xlsx-patch <in.xlsx> <out.xlsx> <spec.json>");
+        eprintln!("usage: easyexcel-cli xlsx-dump [--pretty] <file.xlsx> | xlsx-rewrite <in.xlsx> <out.xlsx> | xlsx-patch <in.xlsx> <out.xlsx> <spec.json> | xlsx-build <spec.json> <out.xlsx>");
         return ExitCode::from(2);
     }
     match args[0].as_str() {
+        "xlsx-build" => {
+            let (Some(spec), Some(dst)) = (args.get(1), args.get(2)) else {
+                eprintln!("usage: easyexcel-cli xlsx-build <spec.json> <out.xlsx>");
+                return ExitCode::from(2);
+            };
+            match build_xlsx(Path::new(spec), Path::new(dst)) {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(e) => {
+                    eprintln!("easyexcel-cli: {e}");
+                    ExitCode::from(1)
+                }
+            }
+        }
         "xlsx-patch" => {
             let (Some(src), Some(dst), Some(spec)) = (args.get(1), args.get(2), args.get(3)) else {
                 eprintln!("usage: easyexcel-cli xlsx-patch <in.xlsx> <out.xlsx> <spec.json>");
@@ -366,5 +382,205 @@ fn patch_xlsx(src: &Path, dst: &Path, spec: &Path) -> Result<(), String> {
     }
     pkg.save_to_path(dst).map_err(|e| format!("save {}: {e}", dst.display()))?;
     println!("patched {} ops -> {}", ops.len(), dst.display());
+    Ok(())
+}
+
+
+fn color_from_json(v: &Value) -> Color {
+    let Some(obj) = v.as_object() else { return Color::AUTO };
+    match obj.get("type").and_then(Value::as_str) {
+        Some("rgb") => obj
+            .get("argb")
+            .and_then(Value::as_str)
+            .and_then(|s| u32::from_str_radix(s, 16).ok())
+            .map_or(Color::AUTO, Color::rgb),
+        Some("indexed") => obj
+            .get("indexed")
+            .and_then(Value::as_u64)
+            .map_or(Color::AUTO, |n| Color::indexed(n as u8)),
+        Some("theme") => obj
+            .get("theme")
+            .and_then(Value::as_u64)
+            .map_or(Color::AUTO, |n| Color::theme(n as u8)),
+        _ => Color::AUTO,
+    }
+}
+
+fn json_bool(v: &Value, key: &str) -> Option<bool> {
+    v.get(key).and_then(Value::as_bool)
+}
+
+fn json_f64(v: &Value, key: &str) -> Option<f64> {
+    v.get(key).and_then(Value::as_f64)
+}
+
+fn halign_from_str(s: &str) -> HAlign {
+    match s {
+        "Left" => HAlign::Left,
+        "Center" => HAlign::Center,
+        "Right" => HAlign::Right,
+        "Fill" => HAlign::Fill,
+        "Justify" => HAlign::Justify,
+        "CenterContinuous" => HAlign::CenterContinuous,
+        "Distributed" => HAlign::Distributed,
+        _ => HAlign::General,
+    }
+}
+
+fn valign_from_str(s: &str) -> VAlign {
+    match s {
+        "Top" => VAlign::Top,
+        "Center" => VAlign::Center,
+        "Justify" => VAlign::Justify,
+        "Distributed" => VAlign::Distributed,
+        _ => VAlign::Bottom,
+    }
+}
+
+fn border_style_from_str(s: &str) -> BorderStyle {
+    match s {
+        "Thin" => BorderStyle::Thin,
+        "Medium" => BorderStyle::Medium,
+        "Thick" => BorderStyle::Thick,
+        "Dashed" => BorderStyle::Dashed,
+        "Dotted" => BorderStyle::Dotted,
+        "Double" => BorderStyle::Double,
+        "Hair" => BorderStyle::Hair,
+        _ => BorderStyle::None,
+    }
+}
+
+fn fill_pattern_from_str(s: &str) -> FillPattern {
+    match s {
+        "solid" => FillPattern::Solid,
+        "gray125" => FillPattern::Gray125,
+        _ if s.starts_with("other:") => {
+            s[6..].parse::<u8>().map_or(FillPattern::None, FillPattern::Other)
+        }
+        _ => FillPattern::None,
+    }
+}
+
+fn style_from_json(v: &Value) -> CellStyle {
+    let mut st = CellStyle::default();
+    if let Some(font) = v.get("font") {
+        if let Some(x) = font.get("name").and_then(Value::as_str) { st.font.name = x.to_owned(); }
+        if let Some(x) = json_f64(font, "size") { st.font.size = x; }
+        if let Some(x) = json_bool(font, "bold") { st.font.bold = x; }
+        if let Some(x) = json_bool(font, "italic") { st.font.italic = x; }
+        if let Some(x) = json_bool(font, "underline") { st.font.underline = x; }
+        if let Some(x) = json_bool(font, "strike") { st.font.strike = x; }
+        if let Some(c) = font.get("color") { st.font.color = color_from_json(c); }
+    }
+    if let Some(fill) = v.get("fill") {
+        if let Some(x) = fill.get("pattern").and_then(Value::as_str) { st.fill.pattern = fill_pattern_from_str(x); }
+        if let Some(c) = fill.get("fg") { st.fill.fg = color_from_json(c); }
+        if let Some(c) = fill.get("bg") { st.fill.bg = color_from_json(c); }
+    }
+    if let Some(x) = v.get("numberFormat").and_then(Value::as_str) { st.number_format = x.to_owned(); }
+    if let Some(x) = v.get("numberFormatId").and_then(Value::as_u64) { st.number_format_id = Some(x as u16); }
+    if let Some(x) = v.get("halign").and_then(Value::as_str) { st.halign = halign_from_str(x); }
+    if let Some(x) = v.get("valign").and_then(Value::as_str) { st.valign = valign_from_str(x); }
+    if let Some(x) = json_bool(v, "wrapText") { st.wrap_text = x; }
+    if let Some(borders) = v.get("borders") {
+        let mut edges: [(&str, &mut easyexcel_model::model::styles::BorderEdge); 4] = [
+            ("left", &mut st.borders.left), ("right", &mut st.borders.right),
+            ("top", &mut st.borders.top), ("bottom", &mut st.borders.bottom),
+        ];
+        for (name, edge) in &mut edges {
+            if let Some(e) = borders.get(*name) {
+                if let Some(x) = e.get("style").and_then(Value::as_str) { edge.style = border_style_from_str(x); }
+                if let Some(c) = e.get("color") { edge.color = color_from_json(c); }
+            }
+        }
+    }
+    st
+}
+
+fn cell_from_json(v: &Value) -> Result<Cell, String> {
+    let kind = v.get("kind").and_then(Value::as_str).unwrap_or("empty");
+    Ok(match kind {
+        "empty" => Cell::Empty,
+        "number" => Cell::Number(v.get("value").and_then(Value::as_f64).ok_or("number cell lacks value")?),
+        "text" => Cell::Text(v.get("value").and_then(Value::as_str).unwrap_or("").to_owned()),
+        "bool" => Cell::Bool(v.get("value").and_then(Value::as_bool).unwrap_or(false)),
+        "error" => {
+            let s = v.get("value").and_then(Value::as_str).unwrap_or("#VALUE!");
+            Cell::Error(CellError::parse(s).ok_or_else(|| format!("unknown error value {s:?}"))?)
+        }
+        "formula" => {
+            let f = v.get("formula").or_else(|| v.get("value")).and_then(Value::as_str)
+                .ok_or("formula cell lacks formula")?;
+            Cell::Formula { expr: f.trim_start_matches('=').to_owned(), cached: CellValue::Empty }
+        }
+        other => return Err(format!("unknown cell kind {other:?}")),
+    })
+}
+
+fn build_xlsx(spec: &Path, dst: &Path) -> Result<(), String> {
+    let text = std::fs::read_to_string(spec).map_err(|e| format!("read {}: {e}", spec.display()))?;
+    let doc: Value = serde_json::from_str(&text).map_err(|e| format!("parse spec: {e}"))?;
+    let mut wb = Workbook::empty();
+    let mut style_ids: Vec<u32> = Vec::new();
+    for sv in doc.get("styles").and_then(Value::as_array).into_iter().flatten() {
+        style_ids.push(wb.styles.intern(style_from_json(sv)));
+    }
+    for shv in doc.get("sheets").and_then(Value::as_array).ok_or("spec needs sheets array")? {
+        let name = shv.get("name").and_then(Value::as_str).ok_or("sheet needs name")?;
+        let mut sh = Sheet::new(name);
+        if let Some(vis) = shv.get("visibility").and_then(Value::as_str) {
+            sh.visibility = match vis { "hidden" => Visibility::Hidden, "veryHidden" => Visibility::VeryHidden, _ => Visibility::Visible };
+        }
+        if let Some(x) = json_f64(shv, "defaultColWidth") { sh.default_col_width = x; }
+        if let Some(x) = json_f64(shv, "defaultRowHeight") { sh.default_row_height = x; }
+        for cv in shv.get("cells").and_then(Value::as_array).into_iter().flatten() {
+            let row = cv.get("row").and_then(Value::as_u64).ok_or("cell needs row")? as u32;
+            let col = cv.get("col").and_then(Value::as_u64).ok_or("cell needs col")? as u32;
+            let cell = cell_from_json(cv).map_err(|e| format!("{name}!R{}C{}: {e}", row + 1, col + 1))?;
+            sh.set(row, col, cell);
+            if let Some(si) = cv.get("style").and_then(Value::as_u64) {
+                let idx = *style_ids.get(si as usize).ok_or_else(|| format!("style index {si} out of range"))?;
+                sh.set_style(row, col, idx);
+            }
+        }
+        for mv in shv.get("merges").and_then(Value::as_array).into_iter().flatten() {
+            let a = mv.as_array().ok_or("merge must be [r1,c1,r2,c2]")?;
+            let n = |i: usize| -> Result<u64, String> { a.get(i).and_then(Value::as_u64).ok_or_else(|| "bad merge bound".to_owned()) };
+            sh.merged.push(CellRange::new(
+                CellAddress::new(n(0)? as u32, n(1)? as u32),
+                CellAddress::new(n(2)? as u32, n(3)? as u32),
+            ));
+        }
+        if let Some(rows) = shv.get("rows").and_then(Value::as_object) {
+            for (k, rv) in rows {
+                let i: u32 = k.parse().map_err(|_| format!("bad row key {k}"))?;
+                sh.rows.insert(i, RowInfo {
+                    height: json_f64(rv, "height"),
+                    hidden: json_bool(rv, "hidden").unwrap_or(false),
+                    style: rv.get("style").and_then(Value::as_u64).map(|x| x as u32),
+                });
+            }
+        }
+        if let Some(cols) = shv.get("columns").and_then(Value::as_object) {
+            for (k, cv) in cols {
+                let i: u32 = k.parse().map_err(|_| format!("bad column key {k}"))?;
+                sh.columns.insert(i, ColInfo {
+                    width: json_f64(cv, "width"),
+                    hidden: json_bool(cv, "hidden").unwrap_or(false),
+                    style: cv.get("style").and_then(Value::as_u64).map(|x| x as u32),
+                });
+            }
+        }
+        if let Some(fr) = shv.get("frozen") {
+            sh.frozen = FrozenPanes {
+                rows: fr.get("rows").and_then(Value::as_u64).unwrap_or(0) as u32,
+                cols: fr.get("cols").and_then(Value::as_u64).unwrap_or(0) as u32,
+            };
+        }
+        wb.sheets.push(sh);
+    }
+    if let Some(a) = doc.get("activeSheet").and_then(Value::as_u64) { wb.active_sheet = a as usize; }
+    easyexcel_xlsx::write_path(&wb, dst).map_err(|e| format!("write_path {}: {e}", dst.display()))?;
+    println!("built {}", dst.display());
     Ok(())
 }
