@@ -18,10 +18,23 @@ use serde_json::{json, Map, Value};
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.is_empty() {
-        eprintln!("usage: easyexcel-cli xlsx-dump [--pretty] <file.xlsx>");
+        eprintln!("usage: easyexcel-cli xlsx-dump [--pretty] <file.xlsx> | xlsx-rewrite <in.xlsx> <out.xlsx>");
         return ExitCode::from(2);
     }
     match args[0].as_str() {
+        "xlsx-rewrite" => {
+            let (Some(src), Some(dst)) = (args.get(1), args.get(2)) else {
+                eprintln!("usage: easyexcel-cli xlsx-rewrite <in.xlsx> <out.xlsx>");
+                return ExitCode::from(2);
+            };
+            match rewrite_xlsx(Path::new(src), Path::new(dst)) {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(e) => {
+                    eprintln!("easyexcel-cli: {e}");
+                    ExitCode::from(1)
+                }
+            }
+        }
         "xlsx-dump" => {
             let pretty = args.iter().any(|a| a == "--pretty");
             let Some(path) = args.iter().skip(1).find(|a| !a.starts_with("--")) else {
@@ -271,5 +284,14 @@ fn dump_xlsx(path: &Path, pretty: bool) -> Result<(), String> {
         serde_json::to_string(&value).map_err(|e| e.to_string())?
     };
     println!("{text}");
+    Ok(())
+}
+
+fn rewrite_xlsx(src: &Path, dst: &Path) -> Result<(), String> {
+    let wb = easyexcel_xlsx::read_path(src)
+        .map_err(|e| format!("read_path {}: {e}", src.display()))?;
+    easyexcel_xlsx::write_path(&wb, dst)
+        .map_err(|e| format!("write_path {}: {e}", dst.display()))?;
+    println!("wrote {}", dst.display());
     Ok(())
 }
