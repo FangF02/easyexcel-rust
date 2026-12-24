@@ -205,6 +205,34 @@ fn merge_component_collection(
     ))
 }
 
+/// Clone `base_style` into a cellXfs entry whose number format is General (`numFmtId=0`).
+///
+/// Returns `(styles_xml, style_index)`; when the base already uses General the
+/// original styles XML and index are returned unchanged. No other XF attributes
+/// are modified (font/fill/border/alignment stay as the base style).
+///
+/// # Errors
+///
+/// When `styles.xml` has no cellXfs or the base style index is out of range.
+pub fn general_number_format_style(styles_xml: &str, base_style: usize) -> Result<(String, u32)> {
+    let xfs = collection_elements(styles_xml, "cellXfs", "xf")?;
+    let base = xfs
+        .get(base_style)
+        .ok_or_else(|| Error::Xlsx(format!("base style index {base_style} is out of range")))?;
+    match attribute_value(base, "numFmtId") {
+        None | Some("0") => return Ok((styles_xml.to_owned(), base_style as u32)),
+        Some(_) => {}
+    }
+    let mut cloned = base.clone();
+    replace_attribute(&mut cloned, "numFmtId", "0")?;
+    if let Some(index) = xfs.iter().position(|existing| existing == &cloned) {
+        return Ok((styles_xml.to_owned(), index as u32));
+    }
+    let index = xfs.len() as u32;
+    let updated = append_collection(styles_xml, "cellXfs", "xf", &[cloned])?;
+    Ok((updated, index))
+}
+
 fn remap_number_format(destination: &mut String, source: &str, xf: &mut String) -> Result<()> {
     let Some(value) = attribute_value(xf, "numFmtId") else {
         return Ok(());

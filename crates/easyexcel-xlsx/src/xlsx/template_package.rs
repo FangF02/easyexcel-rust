@@ -19,7 +19,7 @@ use super::template_styles::{merge_compiled_styles, merge_compiled_styles_onto};
 use super::template_xml::{
     TemplateCellValue, TemplateMergeRange, append_sparse_rows, apply_column_widths,
     apply_merge_ranges, apply_sheet_protection, attribute_value, cell_style_index, escape_xml,
-    set_cell_value, worksheet_max_row,
+    set_cell_style_index, set_cell_value, worksheet_max_row,
 };
 
 const WORKBOOK_PATH: &str = "xl/workbook.xml";
@@ -263,6 +263,35 @@ impl OoxmlTemplatePackage {
         let xml = String::from_utf8(std::mem::take(&mut entry.bytes))
             .map_err(|error| Error::Xlsx(error.to_string()))?;
         entry.bytes = set_cell_value(&xml, row_index, column_index, value)?.into_bytes();
+        Ok(())
+    }
+
+    /// Set one cell's number format to General, cloning its current XF so that
+    /// other cells sharing the old style are untouched.
+    ///
+    /// # Errors
+    ///
+    /// Worksheet/style XML is missing or invalid, or the style index is out of range.
+    pub fn set_cell_number_format_general(
+        &mut self,
+        sheet_name: &str,
+        row_index: u32,
+        column_index: u16,
+    ) -> Result<()> {
+        let path = self.worksheet_path_by_name(sheet_name)?;
+        let reference = a1_reference(row_index, column_index);
+        let sheet_xml = self.entry_xml(&path)?;
+        let style = cell_style_index(&sheet_xml, &reference).unwrap_or(0);
+        let styles_xml = self.entry_xml(STYLES_PATH)?;
+        let (new_styles, new_index) =
+            super::template_styles::general_number_format_style(&styles_xml, style)?;
+        if new_index != style as u32 {
+            let updated = set_cell_style_index(&sheet_xml, &reference, new_index)?;
+            self.entry_mut(&path)?.bytes = updated.into_bytes();
+        }
+        if new_styles != styles_xml {
+            self.entry_mut(STYLES_PATH)?.bytes = new_styles.into_bytes();
+        }
         Ok(())
     }
 

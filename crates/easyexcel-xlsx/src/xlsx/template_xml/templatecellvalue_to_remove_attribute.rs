@@ -318,6 +318,33 @@ fn legacy_password_hash(password: &str) -> u16 {
     hash ^ 0xCE4B
 }
 
+/// 对应 Java：无直接对应对象；Rust 架构扩展。 设置既有单元格的样式索引（保留单元格值）。
+///
+/// # Errors
+///
+/// 找不到指定单元格或 XML 不完整时返回错误。
+pub fn set_cell_style_index(sheet_xml: &str, reference: &str, style: u32) -> Result<String> {
+    for (start, end, cell) in all_cells(sheet_xml) {
+        if attribute_value(cell, "r") == Some(reference) {
+            let replacement = if attribute_value(cell, "s").is_some() {
+                replace_attribute(cell, "s", &style.to_string())
+            } else {
+                let Some(pos) = cell.find('>') else {
+                    return Err(Error::Xlsx("cell start tag is incomplete".to_owned()));
+                };
+                format!("{} s=\"{}\"{}", &cell[..pos], style, &cell[pos..])
+            };
+            return Ok(format!(
+                "{}{}{}",
+                &sheet_xml[..start],
+                replacement,
+                &sheet_xml[end..]
+            ));
+        }
+    }
+    Err(Error::Xlsx(format!("cell {reference} not found")))
+}
+
 /// 对应 Java：无直接对应对象；Rust 架构扩展。 查找既有单元格的样式索引。
 #[must_use]
 pub fn cell_style_index(sheet_xml: &str, reference: &str) -> Option<usize> {

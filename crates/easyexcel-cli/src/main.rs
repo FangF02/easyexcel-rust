@@ -359,6 +359,10 @@ fn patch_xlsx(src: &Path, dst: &Path, spec: &Path) -> Result<(), String> {
         let value = patch_cell_value(op).map_err(|e| format!("op {i}: {e}"))?;
         pkg.set_cell(sheet, addr.row, addr.col as u16, &value)
             .map_err(|e| format!("op {i} ({sheet}!{cell}): {e}"))?;
+        if op.get("numberFormat").and_then(Value::as_str) == Some("General") {
+            pkg.set_cell_number_format_general(sheet, addr.row, addr.col as u16)
+                .map_err(|e| format!("op {i} ({sheet}!{cell}) numberFormat: {e}"))?;
+        }
     }
     pkg.save_to_path(dst).map_err(|e| format!("save {}: {e}", dst.display()))?;
     println!("patched {} ops -> {}", ops.len(), dst.display());
