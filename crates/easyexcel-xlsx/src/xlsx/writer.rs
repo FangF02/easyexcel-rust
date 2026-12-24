@@ -388,6 +388,9 @@ fn build_workbook_xml(wb: &Workbook) -> String {
         }
         s.push_str("</definedNames>");
     }
+    if wb.full_calc_on_load {
+        s.push_str(r#"<calcPr fullCalcOnLoad="1"/>"#);
+    }
     s.push_str("</workbook>");
     s
 }
@@ -441,15 +444,22 @@ fn build_worksheet_xml(
         s.push_str(r#"<dimension ref="A1"/>"#);
     }
 
-    // sheetViews with frozen panes
-    if sheet.frozen.rows > 0 || sheet.frozen.cols > 0 {
-        let top_left = CellAddress::new(sheet.frozen.rows, sheet.frozen.cols).to_a1_relative();
-        s.push_str("<sheetViews><sheetView workbookViewId=\"0\">");
-        let _ = write!(
-            s,
-            r#"<pane xSplit="{}" ySplit="{}" topLeftCell="{}" activePane="bottomRight" state="frozen"/>"#,
-            sheet.frozen.cols, sheet.frozen.rows, top_left
-        );
+    // sheetViews with optional showGridLines and frozen panes
+    let has_frozen = sheet.frozen.rows > 0 || sheet.frozen.cols > 0;
+    if has_frozen || !sheet.show_grid_lines {
+        s.push_str("<sheetViews><sheetView");
+        if !sheet.show_grid_lines {
+            s.push_str(r#" showGridLines="0""#);
+        }
+        s.push_str(" workbookViewId=\"0\">");
+        if has_frozen {
+            let top_left = CellAddress::new(sheet.frozen.rows, sheet.frozen.cols).to_a1_relative();
+            let _ = write!(
+                s,
+                r#"<pane xSplit="{}" ySplit="{}" topLeftCell="{}" activePane="bottomRight" state="frozen"/>"#,
+                sheet.frozen.cols, sheet.frozen.rows, top_left
+            );
+        }
         s.push_str("</sheetView></sheetViews>");
     }
 

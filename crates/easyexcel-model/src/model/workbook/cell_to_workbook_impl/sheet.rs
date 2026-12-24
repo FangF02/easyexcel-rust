@@ -11,6 +11,8 @@ pub struct Sheet {
     pub rows: BTreeMap<u32, RowInfo>,
     pub merged: Vec<CellRange>,
     pub frozen: FrozenPanes,
+    /// Whether the sheet grid lines are shown (OOXML sheetView showGridLines; default true).
+    pub show_grid_lines: bool,
     /// Default column width / row height (character units / points).
     pub default_col_width: f64,
     pub default_row_height: f64,
@@ -35,6 +37,7 @@ impl Sheet {
             rows: BTreeMap::new(),
             merged: Vec::new(),
             frozen: FrozenPanes::default(),
+            show_grid_lines: true,
             default_col_width: 8.43,
             default_row_height: 15.0,
             opaque: Vec::new(),

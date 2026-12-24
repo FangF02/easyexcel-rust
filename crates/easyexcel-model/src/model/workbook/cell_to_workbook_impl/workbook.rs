@@ -5,6 +5,8 @@ pub struct Workbook {
     pub styles: StyleTable,
     pub defined_names: Vec<DefinedName>,
     pub date_system: DateSystem,
+    /// OOXML calcPr fullCalcOnLoad (force full recalculation on open).
+    pub full_calc_on_load: bool,
     pub metadata: Metadata,
     /// Workbook-level opaque parts (themes, pivot caches, VBA project, …).
     pub opaque: Vec<OpaquePart>,

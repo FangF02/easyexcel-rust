@@ -207,6 +207,7 @@ fn read_zip_with_limits<R: Read + Seek>(reader: R, limits: ResourceLimits) -> Re
 
     let mut wb = Workbook::empty();
     wb.date_system = wb_info.date_system;
+    wb.full_calc_on_load = wb_info.full_calc_on_load;
     wb.defined_names = wb_info.defined_names;
 
     // Intern styles into the table; build xf-index -> interned-style-index map.
@@ -358,6 +359,7 @@ include!("reader/sheet_ref.rs");
 pub(super) struct WorkbookInfo {
     pub(super) sheets: Vec<SheetRef>,
     pub(super) date_system: DateSystem,
+    pub(super) full_calc_on_load: bool,
     pub(super) defined_names: Vec<DefinedName>,
 }
 /// 对应 Java：无直接对应对象；Rust 架构扩展。
@@ -367,6 +369,7 @@ pub(super) fn parse_workbook(xml: &[u8]) -> Result<WorkbookInfo> {
 
     let mut sheets = Vec::new();
     let mut date_system = DateSystem::Date1900;
+    let mut full_calc_on_load = false;
     let mut defined_names = Vec::new();
 
     let mut buf = Vec::new();
@@ -386,6 +389,10 @@ pub(super) fn parse_workbook(xml: &[u8]) -> Result<WorkbookInfo> {
                         {
                             date_system = DateSystem::Date1904;
                         }
+                    }
+                    "calcPr" => {
+                        full_calc_on_load = attr(&e, "fullCalcOnLoad")
+                            .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
                     }
                     "sheet" => {
                         let nm = attr(&e, "name").unwrap_or_default();
@@ -439,6 +446,7 @@ pub(super) fn parse_workbook(xml: &[u8]) -> Result<WorkbookInfo> {
     Ok(WorkbookInfo {
         sheets,
         date_system,
+        full_calc_on_load,
         defined_names,
     })
 }
@@ -481,6 +489,11 @@ fn parse_worksheet(
                 let name = local_name(&e);
                 match name.as_str() {
                     "cols" => in_cols = true,
+                    "sheetView" => {
+                        if let Some(v) = attr(&e, "showGridLines") {
+                            sheet.show_grid_lines = !(v == "0" || v.eq_ignore_ascii_case("false"));
+                        }
+                    }
                     "row" => {
                         cur_row = attr(&e, "r")
                             .and_then(|s| s.parse::<u32>().ok())
@@ -523,6 +536,11 @@ fn parse_worksheet(
             Event::Empty(e) => {
                 let name = local_name(&e);
                 match name.as_str() {
+                    "sheetView" => {
+                        if let Some(v) = attr(&e, "showGridLines") {
+                            sheet.show_grid_lines = !(v == "0" || v.eq_ignore_ascii_case("false"));
+                        }
+                    }
                     "col" if in_cols => {
                         parse_col(&e, &mut sheet);
                     }

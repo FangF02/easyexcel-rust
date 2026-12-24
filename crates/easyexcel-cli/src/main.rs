@@ -267,6 +267,7 @@ fn dump_workbook(workbook: &Workbook, path: &str) -> Value {
             "cells": cells,
             "merges": merges,
             "frozen": {"rows": sheet.frozen.rows, "cols": sheet.frozen.cols},
+            "showGridLines": sheet.show_grid_lines,
             "defaultColWidth": sheet.default_col_width,
             "defaultRowHeight": sheet.default_row_height,
             "rows": rows,
@@ -295,6 +296,7 @@ fn dump_workbook(workbook: &Workbook, path: &str) -> Value {
         "path": path,
         "sheetCount": workbook.sheets.len(),
         "dateSystem": format!("{:?}", workbook.date_system),
+        "fullCalcOnLoad": workbook.full_calc_on_load,
         "styles": {"count": workbook.styles.len(), "table": style_table},
         "definedNames": defined_names,
         "metadata": {
@@ -533,6 +535,7 @@ fn build_xlsx(spec: &Path, dst: &Path) -> Result<(), String> {
         }
         if let Some(x) = json_f64(shv, "defaultColWidth") { sh.default_col_width = x; }
         if let Some(x) = json_f64(shv, "defaultRowHeight") { sh.default_row_height = x; }
+        if let Some(x) = json_bool(shv, "showGridLines") { sh.show_grid_lines = x; }
         for cv in shv.get("cells").and_then(Value::as_array).into_iter().flatten() {
             let row = cv.get("row").and_then(Value::as_u64).ok_or("cell needs row")? as u32;
             let col = cv.get("col").and_then(Value::as_u64).ok_or("cell needs col")? as u32;
@@ -580,6 +583,7 @@ fn build_xlsx(spec: &Path, dst: &Path) -> Result<(), String> {
         wb.sheets.push(sh);
     }
     if let Some(a) = doc.get("activeSheet").and_then(Value::as_u64) { wb.active_sheet = a as usize; }
+    if let Some(x) = json_bool(&doc, "fullCalcOnLoad") { wb.full_calc_on_load = x; }
     easyexcel_xlsx::write_path(&wb, dst).map_err(|e| format!("write_path {}: {e}", dst.display()))?;
     println!("built {}", dst.display());
     Ok(())
