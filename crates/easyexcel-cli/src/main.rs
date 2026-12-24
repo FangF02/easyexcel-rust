@@ -503,7 +503,14 @@ fn cell_from_json(v: &Value) -> Result<Cell, String> {
     let kind = v.get("kind").and_then(Value::as_str).unwrap_or("empty");
     Ok(match kind {
         "empty" => Cell::Empty,
-        "number" => Cell::Number(v.get("value").and_then(Value::as_f64).ok_or("number cell lacks value")?),
+        "number" => {
+            let n = if let Some(text) = v.get("valueText").and_then(Value::as_str) {
+                text.parse::<f64>().map_err(|e| format!("bad valueText {text:?}: {e}"))?
+            } else {
+                v.get("value").and_then(Value::as_f64).ok_or("number cell lacks value")?
+            };
+            Cell::Number(n)
+        }
         "text" => Cell::Text(v.get("value").and_then(Value::as_str).unwrap_or("").to_owned()),
         "bool" => Cell::Bool(v.get("value").and_then(Value::as_bool).unwrap_or(false)),
         "error" => {
