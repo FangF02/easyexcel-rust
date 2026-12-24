@@ -249,6 +249,7 @@ fn dump_workbook(workbook: &Workbook, path: &str) -> Value {
         "engine": "easyexcel-rust",
         "path": path,
         "sheetCount": workbook.sheets.len(),
+        "dateSystem": format!("{:?}", workbook.date_system),
         "styles": {"count": workbook.styles.len(), "table": style_table},
         "definedNames": defined_names,
         "metadata": {
