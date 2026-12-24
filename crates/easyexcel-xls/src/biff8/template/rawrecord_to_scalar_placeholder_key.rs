@@ -204,20 +204,38 @@ impl Biff8TemplatePackage {
             .map_err(|_| ExcelError::Xls("BIFF8 supports at most 256 columns".to_owned()))?;
         let sheet_index = self.sheet_index(sheet_name)?;
         let sheet = self.sheets[sheet_index].clone();
+        // Preserve the template cell's XF (styles) when overwriting a value.
+        // `MULRK` / `MULBLANK` carry one XF per cell, so ask for the target
+        // column's entry instead of reading the first cell's XF.
+        let xf = find_cell_record(&self.records, &sheet, row, col)
+            .and_then(|index| cell_xf_at(&self.records[index], col))
+            .unwrap_or(cell.xf);
+        self.write_cell_record(sheet_index, row, col, xf, &cell.value)
+    }
+
+    /// Writes one cell record, replacing the target slot inside a `MULRK` /
+    /// `MULBLANK` run when that is where the cell lives.
+    fn write_cell_record(
+        &mut self,
+        sheet_index: usize,
+        row: u16,
+        col: u8,
+        xf: u16,
+        value: &Biff8Value,
+    ) -> Result<()> {
+        let sheet = self.sheets[sheet_index].clone();
         let existing = find_cell_record(&self.records, &sheet, row, col);
-        let xf = if let Some(index) = existing {
-            // Preserve the template cell's XF (styles) when overwriting a value.
-            if self.records[index].data.len() >= 6 {
-                u16::from_le_bytes([self.records[index].data[4], self.records[index].data[5]])
-            } else {
-                cell.xf
-            }
-        } else {
-            cell.xf
-        };
-        let payload = encode_cell_record(row, col, xf, &cell.value)?;
+        let payload = encode_cell_record(row, col, xf, value)?;
         if let Some(index) = existing {
-            self.records[index] = payload;
+            let record = self.records[index].clone();
+            if let Some(replacements) = expand_multi_cell_record(&record, row, col, &payload) {
+                // A run of adjacent cells becomes individual records (one per
+                // original cell). Record count changes, so re-discover spans.
+                self.records.splice(index..=index, replacements);
+                self.sheets = discover_sheets(&self.records)?;
+            } else {
+                self.records[index] = payload;
+            }
         } else {
             let insert_at = sheet_cell_insert_index(&self.records, &self.sheets[sheet_index]);
             self.records.insert(insert_at, payload);
@@ -1188,35 +1206,14 @@ impl Biff8TemplatePackage {
         replacement: &str,
     ) -> Result<()> {
         let sheet_index = self.sheet_index(sheet_name)?;
-        let sheet = &self.sheets[sheet_index];
-        let existing = find_cell_record(&self.records, sheet, row, col);
-        let xf = if let Some(index) = existing {
-            if self.records[index].data.len() >= 6 {
-                u16::from_le_bytes([self.records[index].data[4], self.records[index].data[5]])
-            } else {
-                XF_GENERAL
-            }
-        } else {
-            XF_GENERAL
-        };
+        let sheet = self.sheets[sheet_index].clone();
+        let xf = find_cell_record(&self.records, &sheet, row, col)
+            .and_then(|index| cell_xf_at(&self.records[index], col))
+            .unwrap_or(XF_GENERAL);
         // Always use LABEL (inline string) for replacements, even when
         // the original was LABELSST — this avoids SST mutation and
         // ensures the replacement text is self-contained.
-        let _cell = Biff8Cell {
-            value: Biff8Value::Text(replacement.to_owned()),
-            xf,
-        };
-        // Force LABEL record type for replacement
-        let payload = encode_label_record(row, col, xf, replacement)?;
-        if let Some(index) = existing {
-            self.records[index] = payload;
-        } else {
-            let insert_at = sheet_cell_insert_index(&self.records, &self.sheets[sheet_index]);
-            self.records.insert(insert_at, payload);
-            self.adjust_indices_after_insert(sheet_index, insert_at);
-        }
-        self.refresh_dimension(sheet_index);
-        Ok(())
+        self.write_cell_record(sheet_index, row, col, xf, &Biff8Value::Text(replacement.to_owned()))
     }
 
     /// 使用调用方解析后的 XF 写入类型化单元格。
@@ -1232,26 +1229,15 @@ impl Biff8TemplatePackage {
         xf: u16,
     ) -> Result<()> {
         let sheet_index = self.sheet_index(sheet_name)?;
-        let sheet = &self.sheets[sheet_index];
-        let existing = find_cell_record(&self.records, sheet, row, col);
-        let payload = encode_cell_record(row, col, xf, &cell.value)?;
-        if let Some(index) = existing {
-            self.records[index] = payload;
-        } else {
-            let insert_at = sheet_cell_insert_index(&self.records, &self.sheets[sheet_index]);
-            self.records.insert(insert_at, payload);
-            self.adjust_indices_after_insert(sheet_index, insert_at);
-        }
-        self.refresh_dimension(sheet_index);
-        Ok(())
+        self.write_cell_record(sheet_index, row, col, xf, &cell.value)
     }
 
     fn cell_xf(&self, sheet_name: &str, row: u16, col: u8) -> u16 {
         self.sheet(sheet_name)
             .ok()
             .and_then(|sheet| find_cell_record(&self.records, sheet, row, col))
-            .and_then(|index| self.records[index].data.get(4..6))
-            .map_or(XF_GENERAL, |bytes| u16::from_le_bytes([bytes[0], bytes[1]]))
+            .and_then(|index| cell_xf_at(&self.records[index], col))
+            .unwrap_or(XF_GENERAL)
     }
 
     fn shift_rows(&mut self, sheet_name: &str, start_row: u16, delta: u16) -> Result<()> {
@@ -1450,7 +1436,7 @@ impl Biff8TemplatePackage {
         data.extend_from_slice(&0u32.to_le_bytes());
         data.extend_from_slice(&u32::from(max_row).to_le_bytes());
         data.extend_from_slice(&0u16.to_le_bytes());
-        data.extend_from_slice(&u16::from(max_col).to_le_bytes());
+        data.extend_from_slice(&max_col.to_le_bytes());
         data.extend_from_slice(&0u16.to_le_bytes());
         if let Some(dim_index) = sheet.dimension_index {
             self.records[dim_index] = RawRecord {

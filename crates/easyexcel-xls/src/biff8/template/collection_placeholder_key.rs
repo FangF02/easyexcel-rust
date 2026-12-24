@@ -562,26 +562,35 @@ fn decode_labelsst_payload(data: &[u8]) -> (u16, u8, Option<String>) {
 fn sheet_max_row(records: &[RawRecord], sheet: &SheetSpan) -> Option<u16> {
     let mut maximum = None;
     for record in &records[sheet.bof_index..=sheet.eof_index] {
-        if let Some((row, _)) = cell_coords(record) {
+        if let Some((row, _, _)) = cell_record_span(record) {
             maximum = Some(maximum.map_or(row, |current: u16| current.max(row)));
         }
     }
     maximum
 }
 
-fn sheet_dimensions(records: &[RawRecord], sheet: &SheetSpan) -> (u16, u8) {
+fn sheet_dimensions(records: &[RawRecord], sheet: &SheetSpan) -> (u16, u16) {
     let mut max_row = 0u16;
-    let mut max_col = 0u8;
+    let mut max_col = 0u16;
     for record in &records[sheet.bof_index..=sheet.eof_index] {
-        if let Some((row, col)) = cell_coords(record) {
+        if let Some((row, _, last_col)) = cell_record_span(record) {
             max_row = max_row.max(row.saturating_add(1));
-            max_col = max_col.max(col.saturating_add(1));
+            // BIFF8 DIMENSION.colMac counts up to 256 columns (0..=255), so a
+            // u8 saturation would turn a book that uses column 255 into 255.
+            max_col = max_col.max(u16::from(last_col) + 1);
         }
     }
     (max_row, max_col)
 }
 
-fn cell_coords(record: &RawRecord) -> Option<(u16, u8)> {
+/// `(row, first_col, last_col)` covered by a cell record.
+///
+/// `MULRK` / `MULBLANK` pack several adjacent cells into one record; treating
+/// them as a single cell made `find_cell_record` miss a target in the middle of
+/// the run (the write then appended a second cell record and left the old value
+/// in the `MUL*` record) and made `sheet_dimensions` shrink `DIMENSION` to the
+/// last *single*-cell record.
+fn cell_record_span(record: &RawRecord) -> Option<(u16, u8, u8)> {
     match record.typ {
         LABEL | LABELSST | NUMBER | RK | BOOLERR | BLANK | FORMULA => {
             if record.data.len() < 4 {
@@ -590,7 +599,73 @@ fn cell_coords(record: &RawRecord) -> Option<(u16, u8)> {
             let row = u16::from_le_bytes([record.data[0], record.data[1]]);
             let col = u16::from_le_bytes([record.data[2], record.data[3]]);
             let col = u8::try_from(col).ok()?;
-            Some((row, col))
+            Some((row, col, col))
+        }
+        MULRK | MULBLANK => {
+            if record.data.len() < 6 {
+                return None;
+            }
+            let row = u16::from_le_bytes([record.data[0], record.data[1]]);
+            let first = u16::from_le_bytes([record.data[2], record.data[3]]);
+            let last = u16::from_le_bytes([
+                record.data[record.data.len() - 2],
+                record.data[record.data.len() - 1],
+            ]);
+            let first = u8::try_from(first).ok()?;
+            let last = u8::try_from(last).ok()?;
+            if last < first {
+                return None;
+            }
+            let count = usize::from(last - first) + 1;
+            let expected = if record.typ == MULRK {
+                4 + count * 6 + 2
+            } else {
+                4 + count * 2 + 2
+            };
+            if record.data.len() != expected {
+                return None;
+            }
+            Some((row, first, last))
+        }
+        _ => None,
+    }
+}
+
+fn cell_coords(record: &RawRecord) -> Option<(u16, u8)> {
+    cell_record_span(record).map(|(row, first, _)| (row, first))
+}
+
+/// XF (style) index of `col` inside a cell record, including `MULRK` and
+/// `MULBLANK` where every entry carries its own XF.
+fn cell_xf_at(record: &RawRecord, col: u8) -> Option<u16> {
+    if record.data.len() < 6 {
+        return None;
+    }
+    match record.typ {
+        LABEL | LABELSST | NUMBER | RK | BOOLERR | BLANK | FORMULA => {
+            Some(u16::from_le_bytes([record.data[4], record.data[5]]))
+        }
+        MULRK => {
+            let (_, first, last) = cell_record_span(record)?;
+            if col < first || col > last {
+                return None;
+            }
+            let offset = 4 + usize::from(col - first) * 6;
+            Some(u16::from_le_bytes([
+                record.data[offset],
+                record.data[offset + 1],
+            ]))
+        }
+        MULBLANK => {
+            let (_, first, last) = cell_record_span(record)?;
+            if col < first || col > last {
+                return None;
+            }
+            let offset = 4 + usize::from(col - first) * 2;
+            Some(u16::from_le_bytes([
+                record.data[offset],
+                record.data[offset + 1],
+            ]))
         }
         _ => None,
     }
@@ -602,8 +677,51 @@ fn find_cell_record(records: &[RawRecord], sheet: &SheetSpan, row: u16, col: u8)
         .enumerate()
         .take(sheet.eof_index + 1)
         .skip(sheet.bof_index)
-        .find(|(_, record)| cell_coords(record) == Some((row, col)))
+        .find(|(_, record)| {
+            cell_record_span(record)
+                .is_some_and(|(r, first, last)| r == row && first <= col && col <= last)
+        })
         .map(|(index, _)| index)
+}
+
+/// Expands a `MULRK` / `MULBLANK` record into single-cell records, putting
+/// `replacement` at `col`. Returns `None` for ordinary one-cell records.
+fn expand_multi_cell_record(
+    record: &RawRecord,
+    row: u16,
+    col: u8,
+    replacement: &RawRecord,
+) -> Option<Vec<RawRecord>> {
+    if record.typ != MULRK && record.typ != MULBLANK {
+        return None;
+    }
+    let (span_row, first, last) = cell_record_span(record)?;
+    if span_row != row || col < first || col > last {
+        return None;
+    }
+    let count = usize::from(last - first) + 1;
+    let mut records = Vec::with_capacity(count);
+    for index in 0..count {
+        let current_col = first.checked_add(u8::try_from(index).ok()?)?;
+        if current_col == col {
+            records.push(replacement.clone());
+            continue;
+        }
+        let mut data = Vec::with_capacity(if record.typ == MULRK { 10 } else { 6 });
+        data.extend_from_slice(&row.to_le_bytes());
+        data.extend_from_slice(&u16::from(current_col).to_le_bytes());
+        if record.typ == MULRK {
+            let offset = 4 + index * 6;
+            data.extend_from_slice(&record.data[offset..offset + 2]); // xf
+            data.extend_from_slice(&record.data[offset + 2..offset + 6]); // rk
+            records.push(RawRecord { typ: RK, data });
+        } else {
+            let offset = 4 + index * 2;
+            data.extend_from_slice(&record.data[offset..offset + 2]); // xf
+            records.push(RawRecord { typ: BLANK, data });
+        }
+    }
+    Some(records)
 }
 
 /// 返回 worksheet row block 中新增单元格的安全插入点。
