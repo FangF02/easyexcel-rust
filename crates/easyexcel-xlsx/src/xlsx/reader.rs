@@ -16,6 +16,7 @@ use easyexcel_model::model::{
 };
 use easyexcel_model::value::CellValue;
 
+use super::shared_formula::translate_shared_formula;
 use super::shared_strings::parse_shared_strings;
 use super::styles::parse_styles;
 use super::xmlutil::{attr, general_ref, local_name, local_name_end, text};
@@ -468,6 +469,8 @@ fn parse_worksheet(
     let mut f_text = String::new();
     let mut is_text = String::new();
     let mut f_is_shared_member = false; // shared formula with no own text
+    let mut f_shared_si: Option<u32> = None;
+    let mut shared_formula_masters: HashMap<u32, (u32, u32, String)> = HashMap::new();
 
     let mut in_cols = false;
 
@@ -506,14 +509,12 @@ fn parse_worksheet(
                         f_text.clear();
                         is_text.clear();
                         f_is_shared_member = false;
+                        f_shared_si = None;
                     }
                     "v" => in_v = true,
                     "f" => {
                         in_f = true;
-                        // shared formula member with no own text?
-                        if attr(&e, "t").as_deref() == Some("shared") {
-                            // text may still follow; treat normally
-                        }
+                        f_shared_si = attr(&e, "si").and_then(|s| s.parse::<u32>().ok());
                     }
                     "t" => in_is_t = true,
                     _ => {}
@@ -538,6 +539,7 @@ fn parse_worksheet(
                     "f" => {
                         // self-closing formula = shared member with no text
                         f_is_shared_member = true;
+                        f_shared_si = attr(&e, "si").and_then(|s| s.parse::<u32>().ok());
                     }
                     "mergeCell" => {
                         if let Some(rstr) = attr(&e, "ref")
@@ -583,6 +585,33 @@ fn parse_worksheet(
                     "c" => {
                         if let Some((r, col)) = cell_ref.take() {
                             let has_formula = !f_text.is_empty() || f_is_shared_member;
+                            // OOXML shared formula: only the master cell has
+                            // text; siblings reference the master by `si` and
+                            // need the master expression translated by their
+                            // offset (same semantics as openpyxl's Translator).
+                            if has_formula {
+                                if f_text.is_empty() {
+                                    if let Some(si) = f_shared_si {
+                                        if let Some((master_row, master_col, master_text)) =
+                                            shared_formula_masters.get(&si)
+                                        {
+                                            let row_delta = i64::from(r) - i64::from(*master_row);
+                                            let col_delta = i64::from(col) - i64::from(*master_col);
+                                            if let Some(translated) = translate_shared_formula(
+                                                master_text,
+                                                row_delta,
+                                                col_delta,
+                                            ) {
+                                                f_text = translated;
+                                            }
+                                        }
+                                    }
+                                } else if let Some(si) = f_shared_si {
+                                    shared_formula_masters
+                                        .entry(si)
+                                        .or_insert_with(|| (r, col, f_text.clone()));
+                                }
+                            }
                             let cell = build_cell(
                                 &cell_type,
                                 &v_text,

@@ -8,6 +8,7 @@ members = [
     "crates/easyexcel-io",
     "crates/easyexcel-xls",
     "crates/easyexcel-xlsx",
+    "crates/easyexcel-cli",
     "crates/easyexcel-csv",
     "crates/easyexcel-tabular",
     "crates/easyexcel-markdown",

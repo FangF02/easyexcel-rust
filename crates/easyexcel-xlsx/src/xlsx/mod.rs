@@ -17,6 +17,7 @@ mod package_reader;
 mod path_io;
 mod reader;
 mod rich_text_segment;
+mod shared_formula;
 mod shared_strings;
 mod source;
 mod stream;

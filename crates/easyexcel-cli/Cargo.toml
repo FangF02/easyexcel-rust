@@ -1,0 +1,17 @@
+[package]
+name = "easyexcel-cli"
+description = "JSON CLI bridge for migrating AuditAuto from openpyxl to easyexcel-rust"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "easyexcel-cli"
+path = "src/main.rs"
+
+[dependencies]
+easyexcel-xlsx = { path = "../easyexcel-xlsx" }
+easyexcel-model = { path = "../easyexcel-model" }
+serde_json.workspace = true

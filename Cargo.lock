@@ -1035,6 +1035,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "easyexcel-cli"
+version = "0.1.4"
+dependencies = [
+ "easyexcel-model",
+ "easyexcel-xlsx",
+ "serde_json",
+]
+
+[[package]]
 name = "easyexcel-csv"
 version = "0.1.4"
 dependencies = [
