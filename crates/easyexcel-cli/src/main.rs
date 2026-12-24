@@ -11,17 +11,33 @@
 use std::path::Path;
 use std::process::ExitCode;
 
+use easyexcel_model::model::addr::CellAddress;
 use easyexcel_model::model::styles::{CellStyle, Color, FillPattern};
 use easyexcel_model::model::{Cell, CellValue, Visibility, Workbook};
+use easyexcel_xlsx::xlsx::template_xml::TemplateCellValue;
+use easyexcel_xlsx::OoxmlTemplatePackage;
 use serde_json::{json, Map, Value};
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.is_empty() {
-        eprintln!("usage: easyexcel-cli xlsx-dump [--pretty] <file.xlsx> | xlsx-rewrite <in.xlsx> <out.xlsx>");
+        eprintln!("usage: easyexcel-cli xlsx-dump [--pretty] <file.xlsx> | xlsx-rewrite <in.xlsx> <out.xlsx> | xlsx-patch <in.xlsx> <out.xlsx> <spec.json>");
         return ExitCode::from(2);
     }
     match args[0].as_str() {
+        "xlsx-patch" => {
+            let (Some(src), Some(dst), Some(spec)) = (args.get(1), args.get(2), args.get(3)) else {
+                eprintln!("usage: easyexcel-cli xlsx-patch <in.xlsx> <out.xlsx> <spec.json>");
+                return ExitCode::from(2);
+            };
+            match patch_xlsx(Path::new(src), Path::new(dst), Path::new(spec)) {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(e) => {
+                    eprintln!("easyexcel-cli: {e}");
+                    ExitCode::from(1)
+                }
+            }
+        }
         "xlsx-rewrite" => {
             let (Some(src), Some(dst)) = (args.get(1), args.get(2)) else {
                 eprintln!("usage: easyexcel-cli xlsx-rewrite <in.xlsx> <out.xlsx>");
@@ -293,5 +309,58 @@ fn rewrite_xlsx(src: &Path, dst: &Path) -> Result<(), String> {
     easyexcel_xlsx::write_path(&wb, dst)
         .map_err(|e| format!("write_path {}: {e}", dst.display()))?;
     println!("wrote {}", dst.display());
+    Ok(())
+}
+
+
+fn patch_cell_value(op: &Value) -> Result<TemplateCellValue, String> {
+    let kind = op.get("kind").and_then(Value::as_str);
+    let value = op.get("value").unwrap_or(&Value::Null);
+    let as_text = || match value {
+        Value::String(s) => s.clone(),
+        Value::Number(n) => n.to_string(),
+        Value::Bool(b) => b.to_string(),
+        other => other.to_string(),
+    };
+    let v = match kind {
+        Some("formula") => TemplateCellValue::Formula(as_text().trim_start_matches('=').to_owned()),
+        Some("text") => TemplateCellValue::Text(as_text()),
+        Some("number") => TemplateCellValue::Number(as_text()),
+        Some("bool") => TemplateCellValue::Bool(as_text().eq_ignore_ascii_case("true")),
+        Some("error") => TemplateCellValue::Error(as_text()),
+        Some("empty") | None if value.is_null() => TemplateCellValue::Empty,
+        Some("empty") => TemplateCellValue::Empty,
+        None => match value {
+            Value::Bool(b) => TemplateCellValue::Bool(*b),
+            Value::Number(n) => TemplateCellValue::Number(n.to_string()),
+            Value::String(s) if s.starts_with('=') => {
+                TemplateCellValue::Formula(s.trim_start_matches('=').to_owned())
+            }
+            Value::String(s) => TemplateCellValue::Text(s.clone()),
+            Value::Null => TemplateCellValue::Empty,
+            other => TemplateCellValue::Text(other.to_string()),
+        },
+        Some(other) => return Err(format!("unknown cell kind {other:?}")),
+    };
+    Ok(v)
+}
+
+fn patch_xlsx(src: &Path, dst: &Path, spec: &Path) -> Result<(), String> {
+    let bytes = std::fs::read(src).map_err(|e| format!("read {}: {e}", src.display()))?;
+    let mut pkg = OoxmlTemplatePackage::from_bytes(&bytes)
+        .map_err(|e| format!("open template package: {e}"))?;
+    let text = std::fs::read_to_string(spec).map_err(|e| format!("read spec {}: {e}", spec.display()))?;
+    let doc: Value = serde_json::from_str(&text).map_err(|e| format!("parse spec: {e}"))?;
+    let ops = doc.get("ops").and_then(Value::as_array).ok_or_else(|| "spec must have an ops array".to_owned())?;
+    for (i, op) in ops.iter().enumerate() {
+        let sheet = op.get("sheet").and_then(Value::as_str).ok_or_else(|| format!("op {i}: missing sheet"))?;
+        let cell = op.get("cell").and_then(Value::as_str).ok_or_else(|| format!("op {i}: missing cell"))?;
+        let addr = CellAddress::parse_a1(cell).ok_or_else(|| format!("op {i}: bad cell {cell:?}"))?;
+        let value = patch_cell_value(op).map_err(|e| format!("op {i}: {e}"))?;
+        pkg.set_cell(sheet, addr.row, addr.col as u16, &value)
+            .map_err(|e| format!("op {i} ({sheet}!{cell}): {e}"))?;
+    }
+    pkg.save_to_path(dst).map_err(|e| format!("save {}: {e}", dst.display()))?;
+    println!("patched {} ops -> {}", ops.len(), dst.display());
     Ok(())
 }
