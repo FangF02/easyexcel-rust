@@ -87,3 +87,96 @@ the whole style table (`font`, `fill`, number format, alignment, borders).
     for the `val not in (None, "")` condition, matching xlsx_cache.
 - `cargo test -p easyexcel-model --lib`: 285 passed;
   `cargo test -p easyexcel-xlsx --lib`: 532 passed.
+
+## Phase 2 — Python read bridge (wf/xlsx_rs.py)
+
+`wf/xlsx_rs.py` calls `easyexcel-cli xlsx-dump`, with masking normalizations for
+openpyxl semantics. It is now the **default** engine for the wired read paths
+(`AUDIT_XLSX_ENGINE` unset → rust; `AUDIT_XLSX_ENGINE=openpyxl` still works).
+
+| AuditAuto read API | parity vs openpyxl (16 ledger .xlsx) |
+|---|---|
+| `xlsx_cache.scan_structure` | 16/16 (formulas, yellow fills, non-black fonts, sheet rows/cols/counts) |
+| `wpd._parse` (data_only view) | 16/16 |
+| `scan.load_cover` / `scan.parse_assign_file` | 16/16 |
+| `dossier._sheet_cells` | 16/16 |
+| `detail_data._parse_statement_file` | 16/16 |
+| `verify._parse_workbook_values` | 16/16 |
+| `fj_helper._load_grid` | 16/16 |
+| `copy_static.read_balance_sheet` / `read_income_statement` | 16/16 |
+| `probe.load` | 16/16 values/styles; merges equal as a set (openpyxl's `MultiCellRange.ranges` is unordered) |
+| `tb_import._load_rows` | 16/16 values/styles; merges equal as a set |
+| `settings._sheet_cells` / `_sheet_cached` / `detect_sheets` | 16/16 |
+| `healthcheck.load_book` | 16/16 |
+
+Notable parity fixes in `wf/xlsx_rs.py`:
+- shared formula siblings: fixed in Rust `reader.rs` + `shared_formula.rs`;
+- array formulas: excluded from the formula map to match xlsx_cache's
+  `isinstance(val, str)` filter; raw `<f t="array">` is detected separately;
+- merged non-anchor cells: openpyxl turns them into `MergedCell` in normal
+  mode; read-only `cell_values` does NOT mask them (matches `data_only=True,
+  read_only=True`);
+- dates: serial → `datetime` following `dateSystem` + number format;
+- empty shared-string `''` vs inline-string `None`; `<dimension>` max row for
+  the read_only view; typed row/col extents from cells+merges+row metadata;
+- `settings` write changes: `number_format="General"` reproduces openpyxl
+  (`Style` clone with `numFmtId=0`, new XF if needed; shared old style untouched).
+
+## Phase 3 — new workbooks (xlsx-build + wf/xlsx_build.py)
+
+- `easyexcel-cli xlsx-build <spec.json> <out.xlsx>`: JSON → Workbook/Sheet/Cell/Style → `write_path`.
+  Supports styles (font/fill/numberFormat/alignment/borders), merges, row heights,
+  column widths, frozen panes, visibility, activeSheet, showGridLines, fullCalcOnLoad.
+- `wf/xlsx_build.py`: openpyxl-compatible write facade (`Workbook`, `Worksheet`, `Cell`,
+  `Font`, `PatternFill`, `Alignment`, `Border`, `Side`, `load_workbook(data_only=...)`,
+  column/row dimensions, merges, freeze, flags). Four writer scripts now import it
+  and have **zero openpyxl imports**: `build_report.py`, `build_workpaper.py`,
+  `fill_qd.py`, `to_xlsx.py`.
+- Rust model/XML: `Color` source kinds (argb/indexed/theme), builtin number-format
+  table aligned with Excel/openpyxl (`builtin_format_code` ids 5–8, 37–44),
+  `Sheet.show_grid_lines`, `Workbook.full_calc_on_load`, `xlsx-build` numeric
+  `valueText` parsing (fixes `serde_json::Value` f64 1-ULP; facade passes `%.16g`
+  text to match openpyxl).
+- Differential results (same input, old openpyxl vs xlsx_build; temp outputs):
+  - `build_report.py`: 558 used cells, value diff 0, style diff 0, merges/freeze/colw/rowh/flags/dims all equal.
+  - `build_workpaper.py`: 640 used cells, value diff 0; all style semantic equal after normalizing openpyxl default-font `name/size=None + theme1` vs Rust Calibri 11/no color (40 default-font representations).
+  - `fill_qd.py`: 482 used cells, value diff 0; same default-font color representation only (116 cells).
+  - `to_xlsx.py`: 5 ledger .xls (incl. 11.4 MB), 553/629/487/1175/9785 used cells; value diff 0; sheet/merges/freeze/dims equal.
+
+## Phase 4 — existing .xlsx lossless edit
+
+- `xlsx-rewrite` (read model → write_path) is NOT used for existing workbooks:
+  it loses styles (2696 used cells diff; fonts 38→19 etc). Kept only as a
+  write-fidelity diagnostic.
+- `easyexcel-cli xlsx-patch <in> <out> <spec.json>` uses `OoxmlTemplatePackage.set_cell`:
+  changes only the target worksheet XML; other ZIP entries byte-identical in smoke.
+  Supports text/number/bool/formula/error/empty, plus `numberFormat:"General"`
+  via `TemplatePackage.set_cell_number_format_general` / `template_styles.rs`
+  `general_number_format_style` / `template_xml::set_cell_style_index`.
+- `wf/settings._apply_xlsx_direct` with default rust:
+  - maps change entries → xlsx-patch ops (`ws[cell]=new` + number_format General);
+  - smoke: `QC-盈余公积-山东绿源` 1-cell change → 18/19 ZIP entries byte-identical,
+    only `xl/worksheets/sheet6.xml` changed, style index preserved; a
+    number-format smoke changes only the intended shared style.
+  - `SETTINGS_FREEZE=1` currently returns False (external-link staticization not implemented).
+- `xlsx-patch` is idempotent for empty ops; only `.xlsx/.xlsm` pass through the rust branch.
+
+## Phase 5 — regression
+
+- Rust: `cargo test -p easyexcel-model --lib` 285 passed; `cargo test -p easyexcel-xlsx --lib` 532 passed.
+- AuditAuto full pytest under default rust (2026-12-25): **700 passed, 6 skipped, 5 failed**.
+  5 failures are data/ledger drift unrelated to migration (`test_onboard` expects 152 workpapers,
+  now 157; `test_regress` live/fast/full gate; `test_learn` gate cascades).
+- Header test after fixing bare import: 175 passed.
+- The temporary differential harnesses live under `/tmp/xlsprobe/` (rebuildable; key files
+  include `build_report_{old,new}.xlsx`, `build_workpaper_{old,new}.xlsx`, `final_fill_qd.xlsx`,
+  `tx_{old,new}_{0..4}.xlsx`).
+
+### Remaining
+
+- `wf/wpdiff.py` still imports openpyxl for its diagnostic inventory/diff (large capability
+  matrix; not yet ported).
+- Already-wired modules still retain openpyxl fallback branches/imports under
+  `AUDIT_XLSX_ENGINE=openpyxl`.
+- `xlsx-rewrite` residual style fidelity is not needed for production and remains a
+  diagnostic (xlsx-patch handles existing edits).
