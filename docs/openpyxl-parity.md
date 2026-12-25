@@ -180,3 +180,23 @@ Notable parity fixes in `wf/xlsx_rs.py`:
   `AUDIT_XLSX_ENGINE=openpyxl`.
 - `xlsx-rewrite` residual style fidelity is not needed for production and remains a
   diagnostic (xlsx-patch handles existing edits).
+
+## Phase 6 — removing eager openpyxl dependency
+
+- `wf/xlsx_cache.py`, `wf/fj_helper.py`: removed top-level openpyxl imports;
+  the openpyxl branches import lazily only when `AUDIT_XLSX_ENGINE=openpyxl`.
+  fj_helper has local `get_column_letter` / `column_index_from_string`.
+- `wf/xlsx_rs.py`: `openpyxl.styles.numbers.is_date_format` and
+  `openpyxl.utils.datetime.from_excel` were replaced with pure-Python copies
+  (`_is_date_format`, `_from_excel`). Full date-predicate parity over 4908
+  distinct style number formats = 0 mismatches; `wpd._parse` on all 16 xlsx is
+  identical with openpyxl blocked from import.
+- `wf/fill_qd.py` (wf/) `read_distribution` `.xlsx` branch now uses
+  `xlsx_rs.normal_view` + `sheet_extents` (synthetic distribution sheet returns
+  the same dict as old openpyxl).
+- Default import smoke test with `sys.modules['openpyxl']=None` passed for the
+  main read modules.
+
+Remaining: wpdiff's diagnostic inventory/diff still uses openpyxl (it was the
+openpyxl capability measurement harness), and fallback openpyxl branches remain
+in already-migrated modules.
