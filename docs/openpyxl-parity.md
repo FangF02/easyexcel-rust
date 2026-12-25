@@ -200,3 +200,34 @@ Notable parity fixes in `wf/xlsx_rs.py`:
 Remaining: wpdiff's diagnostic inventory/diff still uses openpyxl (it was the
 openpyxl capability measurement harness), and fallback openpyxl branches remain
 in already-migrated modules.
+
+## Migration status (2026-12-25)
+
+Done and default:
+
+- Read paths: all AuditAuto production readers that openpyxl was used for are
+  backed by `easyexcel-cli xlsx-dump` / `wf/xlsx_rs.py` (default engine `rust`).
+  `AUDIT_XLSX_ENGINE=openpyxl` remains an explicit fallback only.
+- Style/formula metadata: `xlsx_cache.scan_structure` and the other gate
+  readers match their openpyxl results on the 16 ledger .xlsx files.
+- New-workbook writing: `build_report.py`, `build_workpaper.py`, `fill_qd.py`,
+  `to_xlsx.py` use `wf/xlsx_build.py` + `xlsx-build` (no openpyxl imports).
+  Their generated workbooks match the old openpyxl output in differential runs.
+- Existing xlsx editing: `wf/settings._apply_xlsx_direct` uses
+  `xlsx-patch` (OoxmlTemplatePackage) and is lossless; number_format=General
+  parity included.
+- Diagnostics: `verify.py` read path and `healthcheck.py` are on xlsx_rs.
+- Rust tests: easyexcel-model 285 passed; easyexcel-xlsx 532 passed.
+- AuditAuto pytest under default rust: 700 passed / 6 skipped / 5 failed;
+  all five failures are ledger/data drift (new workpapers, moved file status),
+  not migration regressions.
+
+Known remaining (explicit, not silent):
+
+- `wf/wpdiff.py` (the A-stage openpyxl capability/diff reference harness) still
+  imports openpyxl in its `inventory`/`diff`/`noise` code paths. It is kept as
+  the old-engine comparison baseline, not on any production read/write path.
+- Fallback branches in migrated modules still reference openpyxl lazily
+  (`AUDIT_XLSX_ENGINE=openpyxl`); the default path does not import or execute them.
+- `xlsx-rewrite` remains a diagnostic (whole-model read→write) and is not used
+  for existing xlsx edits.
