@@ -1,0 +1,13 @@
+{
+  "build": [
+    "python3",
+    "parity_app/cli.py",
+    "new"
+  ],
+  "passed": 24,
+  "total": 24,
+  "skipped": 0,
+  "failures": [],
+  "fallback": null,
+  "report": "/Users/yiheng/dev/easyexcel-rust/rust/app-cases/replay-report.md"
+}
