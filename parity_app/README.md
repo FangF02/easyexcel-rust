@@ -20,7 +20,7 @@ recording.
 - `canon.py` — the shared canonical workbook dump (openpyxl reads both files).
 - `old/` — the pre-migration writer sources, from AuditAuto git HEAD
   (`build_report.py`, `build_workpaper.py`, `fill_qd.py`, `to_xlsx.py`, `xlsrd.py`).
-- `inputs.jsonl` — the 24 recorded cases (4 writers, 5 `to_xlsx` inputs, 16 scan inputs).
+- `inputs.jsonl` — the 24 recorded cases: 3 writers (`build_report`, `build_workpaper`, `fill_qd`) + 5 `to_xlsx` inputs + 16 `scan` inputs.
 - `../rust/app-cases/` — the recording written by `rust-anything app record`.
 
 ## Reproduce

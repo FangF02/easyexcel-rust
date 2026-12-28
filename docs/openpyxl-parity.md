@@ -247,7 +247,7 @@ was used as an independent record/replay check of the migration.
   same canonical workbook dump (`canon.py`).
 - Recording (`rust/app-cases/`, 4.2 MB):
   `rust-anything app record . --inputs parity_app/inputs.jsonl --no-traps --timeout 300 -- python3 parity_app/cli.py old`
-  → **24 cases** (4 writers: `build_report`, `build_workpaper`, `fill_qd`,
+  → **24 cases** (3 writers: `build_report`, `build_workpaper`, `fill_qd`;
   `to_xlsx` ×5 inputs; `xlsx_cache.scan_structure` ×16 ledger `.xlsx`).
 - `rust-anything app replay .` → **24/24 cases passed** (old against recording).
 - `rust-anything app replay . --build 'python3 parity_app/cli.py new'` →
