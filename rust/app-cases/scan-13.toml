@@ -1,0 +1,4 @@
+bin.name = "cli"
+args = ["scan", "13"]
+status.code = 0
+fs.sandbox = true

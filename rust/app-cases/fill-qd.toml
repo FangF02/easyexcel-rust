@@ -1,0 +1,4 @@
+bin.name = "cli"
+args = ["fill_qd"]
+status.code = 0
+fs.sandbox = true

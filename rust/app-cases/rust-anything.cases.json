@@ -1,0 +1,104 @@
+{
+  "schema": "rust-anything-cases/1",
+  "original": {
+    "runtime": "python3 Python 3.13.5"
+  },
+  "cases": {
+    "build-report": {
+      "digest": "3ecdd10184bc24b5745bf9a624a96ceb950fc6049fed68e08eb05a6e9094733f",
+      "wild": []
+    },
+    "build-workpaper": {
+      "digest": "dfcfa81a6ca63610a68068a42c9991222dc782b0e7a00ad784f255d6c31e096b",
+      "wild": []
+    },
+    "fill-qd": {
+      "digest": "d0607695efef168f745b12cff8a1a8e4541de4a69c57b2d1f3701af2ccfc8dea",
+      "wild": []
+    },
+    "scan-0": {
+      "digest": "9a4ef59b3e145b970fb4540afe04aaed5cf5cc11d537b6c4e1261811d894aaec",
+      "wild": []
+    },
+    "scan-1": {
+      "digest": "2f8d389385c5ce3743476c6a736f80d1a36680dadd4ed4a9be8c29f3bbd4e3f6",
+      "wild": []
+    },
+    "scan-10": {
+      "digest": "af887e9177eec9141bd963e36a2018c131d3104e4aae56d381b16770a6fd8964",
+      "wild": []
+    },
+    "scan-11": {
+      "digest": "16017636d37298771051a400efdf9dc578eeb31f54fac57ffc16a1a3b3a53a12",
+      "wild": []
+    },
+    "scan-12": {
+      "digest": "dd089cfabe69739559ff3d61d21225bbad53d78784539d9c25096b89034575d5",
+      "wild": []
+    },
+    "scan-13": {
+      "digest": "91b7c3f2fae930dbc4c668b30c71e74130245989fe36d74d7193cef2cf2c17fc",
+      "wild": []
+    },
+    "scan-14": {
+      "digest": "917b37f7531756d5f951c730c11927d128b6b7fef7169583fc96cd37ecdfffaf",
+      "wild": []
+    },
+    "scan-15": {
+      "digest": "eeca6438e05624b88dff6beafb0c6f9f7e375bbcbb998f925b24935e229af9df",
+      "wild": []
+    },
+    "scan-2": {
+      "digest": "b38a3965f9b8b8d640803bf3072c5b9cc9422788bbc48a290787ff4018a3b596",
+      "wild": []
+    },
+    "scan-3": {
+      "digest": "17751178e54e2ac280c91f535ebe9bb9e550928830b180cddf4681a90618065b",
+      "wild": []
+    },
+    "scan-4": {
+      "digest": "e46a39507ffffc688a024703bc43a7f70e08969370f703cfc8e874d06abbce2c",
+      "wild": []
+    },
+    "scan-5": {
+      "digest": "cdef18816703660860fa062f2fda3d3c454c64152d785265db374328c640e209",
+      "wild": []
+    },
+    "scan-6": {
+      "digest": "35b185fbcc66b2c34e7c0af889718449076b67cab41c16668f6629b8df14f8aa",
+      "wild": []
+    },
+    "scan-7": {
+      "digest": "fd76e2221809f8ea37aa724a782baaccc8d22c66149f8818a107396f41f7126a",
+      "wild": []
+    },
+    "scan-8": {
+      "digest": "becdc0f65bd71fc2d87a7a2e5c56b74ab9bceb74ad8ad09a2a9dab8755e5b447",
+      "wild": []
+    },
+    "scan-9": {
+      "digest": "6b0b44754f64f36a699fa1c971556d21316e657948afd7174c0df7b4187762b8",
+      "wild": []
+    },
+    "to-xlsx-0": {
+      "digest": "d9c21fd9b84fbf6a1a87dd8f6d5ea82e7e5f9427a8bf955a64aef26b14030054",
+      "wild": []
+    },
+    "to-xlsx-1": {
+      "digest": "817c1b416114772acc52c91f08f691b50932da20a7570bb5ea32fbc28f0f8b91",
+      "wild": []
+    },
+    "to-xlsx-2": {
+      "digest": "ac2ff8dc2c0a37c7f98d6593dbf9e0b82aa0d8c504a91ba7b9ca633bc7baf6eb",
+      "wild": []
+    },
+    "to-xlsx-3": {
+      "digest": "099631adda1df6318fd87f7d65cb409cbfa62216d5a73601f7710d6c8f9f4bc7",
+      "wild": []
+    },
+    "to-xlsx-4": {
+      "digest": "fa351d72d7e80359c15b587c2e1365a7474fccc2f4c19d2d512042115c3ef43a",
+      "wild": []
+    }
+  }
+}

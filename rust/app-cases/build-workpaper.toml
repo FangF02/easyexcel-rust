@@ -1,0 +1,4 @@
+bin.name = "cli"
+args = ["build_workpaper"]
+status.code = 0
+fs.sandbox = true

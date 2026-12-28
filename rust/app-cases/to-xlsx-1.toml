@@ -1,0 +1,4 @@
+bin.name = "cli"
+args = ["to_xlsx", "1"]
+status.code = 0
+fs.sandbox = true

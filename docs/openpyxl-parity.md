@@ -231,3 +231,36 @@ Known remaining (explicit, not silent):
   (`AUDIT_XLSX_ENGINE=openpyxl`); the default path does not import or execute them.
 - `xlsx-rewrite` remains a diagnostic (whole-model read→write) and is not used
   for existing xlsx edits.
+
+## Phase 7 — rust-anything verification (2026-12-28)
+
+`rust-anything` v6.4.1 (built from `~/dev/rust-anything`, commit `65e1d1d4`)
+was used as an independent record/replay check of the migration.
+
+- `rust-anything analyze ~/AuditAuto`: 113 source files, 21 units; the top
+  priority units it proposes are the remaining AppleScript fill scripts
+  (`fill_sc.py`, `fill_sf.py`, `fill_fj1.py`, ...) — the `.xls` path that has
+  not been migrated to Rust yet.
+- Harness: `parity_app/` (see its README). `cli.py old` runs the pre-migration
+  openpyxl writers / openpyxl read engine; `cli.py new` runs the current
+  xlsx_build + easyexcel-cli writers / xlsx_rs read engine. Both print the
+  same canonical workbook dump (`canon.py`).
+- Recording (`rust/app-cases/`, 4.2 MB):
+  `rust-anything app record . --inputs parity_app/inputs.jsonl --no-traps --timeout 300 -- python3 parity_app/cli.py old`
+  → **24 cases** (4 writers: `build_report`, `build_workpaper`, `fill_qd`,
+  `to_xlsx` ×5 inputs; `xlsx_cache.scan_structure` ×16 ledger `.xlsx`).
+- `rust-anything app replay .` → **24/24 cases passed** (old against recording).
+- `rust-anything app replay . --build 'python3 parity_app/cli.py new'` →
+  **24/24 cases passed**.
+
+Harness adjustments, same on both sides: the moved `PROJ` path is patched;
+`build_workpaper.py`'s minute-resolution `NOW` is frozen; outputs go to a temp
+dir. `canon.py` folds only the known equivalent representations (default font
+colour theme=1 vs none, default font name/size None vs Calibri/11, diagonal
+border None vs [None, None]); values, number formats, fonts, fills, alignment,
+merges, widths, heights, freeze, gridlines and sheet state are compared exactly.
+The check is semantic, not byte-identical xlsx.
+
+Not covered by the recording: the `xlsx-patch`/settings edit path, `wpdiff`
+(the openpyxl comparison baseline), and the `.xls` AppScript path
+(`wf/fill_cells.py` etc.).

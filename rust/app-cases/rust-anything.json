@@ -1,0 +1,36 @@
+{
+  "schema": "rust-anything/app-cases@1",
+  "name": "cli",
+  "run": [
+    "python3",
+    "parity_app/cli.py",
+    "old"
+  ],
+  "timeout_secs": 300,
+  "recorded": [
+    "build-report",
+    "build-workpaper",
+    "fill-qd",
+    "to-xlsx-0",
+    "to-xlsx-1",
+    "to-xlsx-2",
+    "to-xlsx-3",
+    "to-xlsx-4",
+    "scan-0",
+    "scan-1",
+    "scan-2",
+    "scan-3",
+    "scan-4",
+    "scan-5",
+    "scan-6",
+    "scan-7",
+    "scan-8",
+    "scan-9",
+    "scan-10",
+    "scan-11",
+    "scan-12",
+    "scan-13",
+    "scan-14",
+    "scan-15"
+  ]
+}
