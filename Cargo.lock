@@ -1039,6 +1039,7 @@ name = "easyexcel-cli"
 version = "0.1.4"
 dependencies = [
  "easyexcel-model",
+ "easyexcel-xls",
  "easyexcel-xlsx",
  "serde_json",
 ]

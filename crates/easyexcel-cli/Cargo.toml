@@ -13,5 +13,6 @@ path = "src/main.rs"
 
 [dependencies]
 easyexcel-xlsx = { path = "../easyexcel-xlsx" }
+easyexcel-xls = { path = "../easyexcel-xls" }
 easyexcel-model = { path = "../easyexcel-model" }
 serde_json.workspace = true

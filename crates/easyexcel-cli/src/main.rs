@@ -67,6 +67,25 @@ fn main() -> ExitCode {
                 }
             }
         }
+        "xls-insert-rows" => {
+            let (Some(src), Some(dst), Some(sheet), Some(row), Some(count)) = (
+                args.get(1),
+                args.get(2),
+                args.get(3),
+                args.get(4),
+                args.get(5),
+            ) else {
+                eprintln!("usage: easyexcel-cli xls-insert-rows <in.xls> <out.xls> <sheet> <at_row_0based> <count>");
+                return ExitCode::from(2);
+            };
+            match insert_xls_rows(src, dst, sheet, row, count) {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(e) => {
+                    eprintln!("easyexcel-cli: {e}");
+                    ExitCode::from(1)
+                }
+            }
+        }
         "xlsx-dump" => {
             let pretty = args.iter().any(|a| a == "--pretty");
             let Some(path) = args.iter().skip(1).find(|a| !a.starts_with("--")) else {
@@ -593,5 +612,25 @@ fn build_xlsx(spec: &Path, dst: &Path) -> Result<(), String> {
     if let Some(x) = json_bool(&doc, "fullCalcOnLoad") { wb.full_calc_on_load = x; }
     easyexcel_xlsx::write_path(&wb, dst).map_err(|e| format!("write_path {}: {e}", dst.display()))?;
     println!("built {}", dst.display());
+    Ok(())
+}
+
+fn insert_xls_rows(src: &str, dst: &str, sheet: &str, at_row: &str, count: &str) -> Result<(), String> {
+    let at: u16 = at_row
+        .parse()
+        .map_err(|_| format!("invalid at_row: {at_row}"))?;
+    let n: u16 = count
+        .parse()
+        .map_err(|_| format!("invalid count: {count}"))?;
+    let bytes = std::fs::read(src).map_err(|e| format!("read {src}: {e}"))?;
+    let mut package = easyexcel_xls::biff8::Biff8TemplatePackage::from_bytes(&bytes)
+        .map_err(|e| format!("open {src}: {e}"))?;
+    package
+        .insert_rows(sheet, at, n)
+        .map_err(|e| format!("insert_rows {sheet} at {at} x {n}: {e}"))?;
+    let out = package
+        .to_bytes()
+        .map_err(|e| format!("serialize {dst}: {e}"))?;
+    std::fs::write(dst, out).map_err(|e| format!("write {dst}: {e}"))?;
     Ok(())
 }

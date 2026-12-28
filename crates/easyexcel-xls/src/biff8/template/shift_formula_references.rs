@@ -602,3 +602,38 @@ fn ptg_encoded_len(tokens: &[u8], cursor: usize, base: u8) -> Result<usize> {
     }
     Ok(fixed)
 }
+
+/// 按插入行修正**其他工作表**中指向被插入行工作表的 3D 引用。
+///
+/// 只处理指向 `target_sheet` 的 `PtgRef3d` / `PtgArea3d`；本表相对引用
+/// (`PtgRefN` / `PtgAreaN`) 不移动，所以 `shift_local_references = false`。
+fn shift_cross_sheet_formula_references(
+    record: &mut RawRecord,
+    start_row: u16,
+    delta: u16,
+    target_sheet: u16,
+    extern_sheet_ranges: &[Option<(u16, u16)>],
+) -> Result<()> {
+    if record.data.len() < 22 {
+        return Ok(());
+    }
+    let formula_row = u16::from_le_bytes([record.data[0], record.data[1]]);
+    let token_len = usize::from(u16::from_le_bytes([record.data[20], record.data[21]]));
+    let token_end = 22usize
+        .checked_add(token_len)
+        .ok_or_else(|| ExcelError::Xls("BIFF8 FORMULA token length overflow".to_owned()))?;
+    let tokens = record
+        .data
+        .get_mut(22..token_end)
+        .ok_or_else(|| ExcelError::Xls("truncated BIFF8 FORMULA tokens".to_owned()))?;
+    shift_formula_token_rows(
+        tokens,
+        formula_row,
+        formula_row,
+        start_row,
+        delta,
+        false,
+        target_sheet,
+        extern_sheet_ranges,
+    )
+}

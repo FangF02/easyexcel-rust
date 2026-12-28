@@ -206,3 +206,133 @@
         }
         Ok(())
     }
+
+    // =========================================================================
+    // insert_rows — Excel-compatible Insert Sheet Rows
+    // =========================================================================
+
+    #[test]
+    fn insert_rows_shifts_values_and_copies_anchor_xf() -> Result<()> {
+        let bytes = template_with_values()?;
+        let mut package = Biff8TemplatePackage::from_bytes(&bytes)?;
+        let sheet_index = package.sheet_index("Data")?;
+        let eof = package.sheets[sheet_index].eof_index;
+        // Anchor row 0 col 2 gets a custom XF; row 1 col 2 another XF + value.
+        package.records.insert(
+            eof,
+            encode_cell_record(0, 2, 20, &Biff8Value::Text("anchor".to_owned()))?,
+        );
+        package.records.insert(
+            eof + 1,
+            encode_cell_record(1, 2, 30, &Biff8Value::Number(7.0))?,
+        );
+        package.sheets = discover_sheets(&package.records)?;
+
+        package.insert_rows("Data", 1, 1)?;
+
+        let sheet = package.sheets[package.sheet_index("Data")?].clone();
+        let xf = |row: u16, col: u8| {
+            find_cell_record(&package.records, &sheet, row, col)
+                .and_then(|index| cell_xf_at(&package.records[index], col))
+        };
+        assert_eq!(xf(0, 0), Some(XF_GENERAL));
+        assert_eq!(xf(0, 2), Some(20));
+        // New row 1: blank cells copy the anchor row's per-column XF.
+        assert_eq!(xf(1, 0), Some(XF_GENERAL));
+        assert_eq!(xf(1, 1), Some(XF_GENERAL));
+        assert_eq!(xf(1, 2), Some(20));
+        // The shifted row keeps its own XF.
+        assert_eq!(xf(2, 2), Some(30));
+        assert_eq!(xf(2, 0), Some(XF_GENERAL));
+
+        let wb = crate::xls::read(std::io::Cursor::new(package.to_bytes()?))?;
+        let ws = wb.sheets.iter().find(|s| s.name == "Data").expect("Data");
+        assert_eq!(ws.cells.get(&(0, 0)), Some(&easyexcel_model::model::Cell::Number(42.0)));
+        assert_eq!(ws.cells.get(&(2, 2)), Some(&easyexcel_model::model::Cell::Number(7.0)));
+        assert!(ws.cells.get(&(1, 2)).map_or(true, easyexcel_model::model::Cell::is_empty));
+        Ok(())
+    }
+
+    #[test]
+    fn insert_rows_shifts_merges_and_expands_formula_range() -> Result<()> {
+        let mut book = crate::biff8::Biff8Book::default();
+        {
+            let sheet = book.sheet_mut("Data");
+            sheet.cells.insert((0, 0), Biff8Cell::general(Biff8Value::Number(1.0)));
+            sheet.cells.insert((1, 0), Biff8Cell::general(Biff8Value::Number(2.0)));
+            sheet.cells.insert((2, 0), Biff8Cell::general(Biff8Value::Number(3.0)));
+            sheet.cells.insert(
+                (3, 0),
+                Biff8Cell::general(Biff8Value::Formula("SUM(A1:A3)".to_owned())),
+            );
+            sheet.merges.push(Biff8Merge {
+                first_row: 1,
+                last_row: 3,
+                first_col: 0,
+                last_col: 1,
+            });
+        }
+        let bytes = book.to_cfb_bytes()?;
+        let mut package = Biff8TemplatePackage::from_bytes(&bytes)?;
+        package.insert_rows("Data", 2, 1)?;
+
+        let wb = crate::xls::read(std::io::Cursor::new(package.to_bytes()?))?;
+        let ws = wb.sheets.iter().find(|s| s.name == "Data").expect("Data");
+        // The formula moved down and the range grew to include the new row.
+        match ws.cells.get(&(4, 0)) {
+            Some(easyexcel_model::model::Cell::Formula { expr, .. }) => {
+                let got = expr.to_uppercase().replace('$', "");
+                assert_eq!(got.trim_start_matches('='), "SUM(A1:A4)");
+            }
+            other => panic!("expected shifted formula, got {other:?}"),
+        }
+        let merge = ws.merged.iter().find(|m| m.start.col == 0 && m.end.col == 1)
+            .expect("merge shifted");
+        assert_eq!((merge.start.row, merge.end.row), (1, 4));
+        Ok(())
+    }
+
+    #[test]
+    fn insert_rows_rejects_overflow_and_missing_sheet() -> Result<()> {
+        let bytes = template_with_values()?;
+        let mut package = Biff8TemplatePackage::from_bytes(&bytes)?;
+        assert!(package.insert_rows("Data", 65535, 2).is_err());
+        assert!(package.insert_rows("NoSuch", 0, 1).is_err());
+        assert!(package.insert_rows("Data", 0, 0).is_ok());
+        Ok(())
+    }
+
+    #[test]
+    fn insert_rows_copies_anchor_row_height_and_shifts_old_heights() -> Result<()> {
+        let mut book = crate::biff8::Biff8Book::default();
+        {
+            let sheet = book.sheet_mut("Data");
+            sheet.cells.insert((0, 0), Biff8Cell::general(Biff8Value::Text("a".to_owned())));
+            sheet.cells.insert((1, 0), Biff8Cell::general(Biff8Value::Text("b".to_owned())));
+            sheet.cells.insert((2, 0), Biff8Cell::general(Biff8Value::Text("c".to_owned())));
+            sheet.row_heights.insert(0, 30);
+            sheet.row_heights.insert(1, 25);
+            sheet.row_heights.insert(2, 20);
+        }
+        let bytes = book.to_cfb_bytes()?;
+        let mut package = Biff8TemplatePackage::from_bytes(&bytes)?;
+        package.insert_rows("Data", 1, 2)?;
+
+        let sheet = package.sheets[package.sheet_index("Data")?].clone();
+        let height = |row: u16| -> Option<u16> {
+            package.records[sheet.bof_index..sheet.eof_index]
+                .iter()
+                .find(|record| {
+                    record.typ == ROW_SID
+                        && record.data.len() >= 8
+                        && u16::from_le_bytes([record.data[0], record.data[1]]) == row
+                })
+                .map(|record| u16::from_le_bytes([record.data[6], record.data[7]]))
+        };
+        assert_eq!(height(0), Some(600)); // 30 pt
+        assert_eq!(height(1), Some(600)); // copied from anchor
+        assert_eq!(height(2), Some(600)); // copied from anchor
+        assert_eq!(height(3), Some(500)); // shifted old row 1 (25 pt)
+        assert_eq!(height(4), Some(400)); // shifted old row 2 (20 pt)
+        Ok(())
+    }

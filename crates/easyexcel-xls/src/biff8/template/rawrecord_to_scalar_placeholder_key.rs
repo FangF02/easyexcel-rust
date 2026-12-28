@@ -183,6 +183,103 @@ impl Biff8TemplatePackage {
         Ok(next_row)
     }
 
+    /// Excel-compatible **Insert Sheet Rows**: insert `count` blank rows at
+    /// `at_row` (0-based) and shift the rows at/below it down.
+    ///
+    /// Matches what Excel does for a whole-row insert:
+    /// - cell records below `at_row` shift down (values and formulas);
+    /// - formula references, merged ranges, conditional formatting, data
+    ///   validations, names, hyperlinks, notes and drawing anchors shift with
+    ///   them (same machinery as [`Self::shift_rows`]);
+    /// - the new rows are blank and copy the cell formats (XF) of the row
+    ///   directly above (`at_row - 1`); no values or formulas are copied;
+    /// - row records (heights / hidden flags) shift with their rows, and the
+    ///   new rows take the row height of the row above.
+    ///
+    /// Returns an error (and leaves the package unchanged) when the sheet is
+    /// missing or the insertion would pass the BIFF8 65536-row limit.
+    pub fn insert_rows(&mut self, sheet_name: &str, at_row: u16, count: u16) -> Result<()> {
+        if count == 0 {
+            return Ok(());
+        }
+        let sheet_index = self.sheet_index(sheet_name)?;
+        if u32::from(at_row) + u32::from(count) > 0x1_0000 {
+            return Err(ExcelError::Xls(
+                "BIFF8 supports at most 65536 rows".to_owned(),
+            ));
+        }
+        let snapshot = self.clone();
+        let result = self.insert_rows_inner(sheet_index, sheet_name, at_row, count);
+        if result.is_err() {
+            *self = snapshot;
+        }
+        result
+    }
+
+    fn insert_rows_inner(
+        &mut self,
+        sheet_index: usize,
+        sheet_name: &str,
+        at_row: u16,
+        count: u16,
+    ) -> Result<()> {
+        // Capture the anchor row's per-column XF *before* the rows move.
+        let anchor_sheet = self.sheets[sheet_index].clone();
+        let mut anchor: Vec<(u8, u16)> = Vec::new();
+        if at_row > 0 {
+            for col in 0..=255u8 {
+                if let Some(index) =
+                    find_cell_record(&self.records, &anchor_sheet, at_row - 1, col)
+                {
+                    if let Some(xf) = cell_xf_at(&self.records[index], col) {
+                        anchor.push((col, xf));
+                    }
+                }
+            }
+        }
+        self.shift_rows(sheet_name, at_row, count)?;
+        // New rows are blank and carry the format of the row above (Excel).
+        for offset in 0..count {
+            let row = at_row
+                .checked_add(offset)
+                .ok_or_else(|| ExcelError::Xls("BIFF8 insert exceeds 65536 rows".to_owned()))?;
+            for &(col, xf) in &anchor {
+                let cell = Biff8Cell {
+                    value: Biff8Value::Blank,
+                    xf,
+                };
+                self.set_cell_with_xf(sheet_name, row, col, &cell, xf)?;
+            }
+        }
+        // Excel also gives the new rows the row height / ROW-record flags of
+        // the row above (shift_rows has already moved the old ROW records down).
+        if at_row > 0 {
+            let sheet = self.sheets[sheet_index].clone();
+            let anchor_row = at_row - 1;
+            let anchor_idx = (sheet.bof_index..sheet.eof_index).find(|&i| {
+                let record = &self.records[i];
+                record.typ == ROW_SID
+                    && record.data.len() >= 2
+                    && u16::from_le_bytes([record.data[0], record.data[1]]) == anchor_row
+            });
+            if let Some(anchor_idx) = anchor_idx {
+                let template = self.records[anchor_idx].clone();
+                let mut insert_at = anchor_idx + 1;
+                for offset in 0..count {
+                    let mut data = template.data.clone();
+                    let row = at_row.saturating_add(offset);
+                    if data.len() >= 2 {
+                        data[0..2].copy_from_slice(&row.to_le_bytes());
+                    }
+                    self.records.insert(insert_at, RawRecord { typ: ROW_SID, data });
+                    self.adjust_indices_after_insert(sheet_index, insert_at);
+                    insert_at += 1;
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// 对应 Java：HSSFSheet#getLastRowNum。 Writes a cell value at `(row, col)`, replacing any existing cell record.
     ///
     /// Existing XF indexes are reused when overwriting a cell; new cells use
@@ -1277,7 +1374,8 @@ impl Biff8TemplatePackage {
                         &extern_sheet_ranges,
                     )?;
                 }
-                LABEL | LABELSST | NUMBER | RK | BOOLERR | BLANK | ROW_SID | NOTE_SID => {
+                LABEL | LABELSST | NUMBER | RK | BOOLERR | BLANK | MULRK | MULBLANK | ROW_SID
+                | NOTE_SID => {
                     shift_record_row(record, start_row, delta)?;
                 }
                 HYPERLINK_SID => shift_range_rows(&mut record.data, start_row, delta)?,
@@ -1323,6 +1421,29 @@ impl Biff8TemplatePackage {
                 *row = row.checked_add(delta).ok_or_else(|| {
                     ExcelError::Xls("BIFF8 collection fill exceeds 65536 rows".to_owned())
                 })?;
+            }
+        }
+        // Excel also adjusts formulas on OTHER sheets whose 3-D references
+        // point at this sheet (e.g. ='QC-1明细表'!C12 on a cover sheet).
+        let target_sheet = sheet.bound_sheet_index;
+        let other_ranges: Vec<(usize, usize)> = self
+            .sheets
+            .iter()
+            .enumerate()
+            .filter(|(index, _)| *index != sheet_index)
+            .map(|(_, other)| (other.bof_index, other.eof_index))
+            .collect();
+        for (bof, eof) in other_ranges {
+            for record in &mut self.records[bof..eof] {
+                if record.typ == FORMULA {
+                    shift_cross_sheet_formula_references(
+                        record,
+                        start_row,
+                        delta,
+                        target_sheet,
+                        &extern_sheet_ranges,
+                    )?;
+                }
             }
         }
         self.refresh_dimension(sheet_index);
