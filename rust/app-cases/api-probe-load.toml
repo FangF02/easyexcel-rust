@@ -1,0 +1,4 @@
+bin.name = "cli"
+args = ["api", "probe.load"]
+status.code = 0
+fs.sandbox = true

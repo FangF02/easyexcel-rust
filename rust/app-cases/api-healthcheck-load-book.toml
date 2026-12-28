@@ -1,0 +1,4 @@
+bin.name = "cli"
+args = ["api", "healthcheck.load_book"]
+status.code = 0
+fs.sandbox = true

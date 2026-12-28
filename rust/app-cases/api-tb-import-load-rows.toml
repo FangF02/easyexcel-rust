@@ -1,0 +1,4 @@
+bin.name = "cli"
+args = ["api", "tb_import._load_rows"]
+status.code = 0
+fs.sandbox = true

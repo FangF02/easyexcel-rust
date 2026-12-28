@@ -1,0 +1,4 @@
+bin.name = "cli"
+args = ["api", "settings._sheet_cells"]
+status.code = 0
+fs.sandbox = true

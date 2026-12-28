@@ -4,8 +4,8 @@
     "parity_app/cli.py",
     "new"
   ],
-  "passed": 24,
-  "total": 24,
+  "passed": 42,
+  "total": 42,
   "skipped": 0,
   "failures": [],
   "fallback": null,

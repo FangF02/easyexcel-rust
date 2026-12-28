@@ -4,6 +4,66 @@
     "runtime": "python3 Python 3.13.5"
   },
   "cases": {
+    "api-copy-static-read-balance-sheet": {
+      "digest": "86ed8c9536a5f3d29a83ca5ec88c85b7e7fca4c7b7718a6795aea0d17507a388",
+      "wild": []
+    },
+    "api-copy-static-read-income-statement": {
+      "digest": "62f4169e877d4afdb8f2910c0e9b34537f636bbcd98cdd53f57ef96ca11d5638",
+      "wild": []
+    },
+    "api-detail-data-parse-statement-file": {
+      "digest": "0f595c5e2793f0b6847e835b83ec667783cd2ef1402cd8c3775b6b73185c780e",
+      "wild": []
+    },
+    "api-dossier-sheet-cells": {
+      "digest": "76fbacc09d6fbeed6de9c12c22aa40d566849391d87be4f722d4cee31c6c3465",
+      "wild": []
+    },
+    "api-fj-helper-load-grid": {
+      "digest": "1828e8e198f642cc5e5e8143e4f119bdf4cfe859d6756d68aaa851b1be325e5f",
+      "wild": []
+    },
+    "api-healthcheck-load-book": {
+      "digest": "184bef6706f2ab8471c5429f88baa65b91c48afbfb05c212bbbac721c3c52c51",
+      "wild": []
+    },
+    "api-probe-load": {
+      "digest": "f6b2b0e8a7dfe31dedb50bf1ec874328841b15beb5baa4197578e917afbd4341",
+      "wild": []
+    },
+    "api-scan-load-cover": {
+      "digest": "81d7d19f67cfc85e4797a6cef773f668f327d3bb786326ea390a3c31d5ac25f5",
+      "wild": []
+    },
+    "api-scan-parse-assign-file": {
+      "digest": "59bb8e4d5645eb611edb94377c686ba4dc52e9f791385d1c6f1d3efddfba964a",
+      "wild": []
+    },
+    "api-settings-detect-sheets": {
+      "digest": "bc68124b4bf498351c1ed56b4291c5ec5ba103899cc4ab0caadf7815b15745e8",
+      "wild": []
+    },
+    "api-settings-sheet-cached": {
+      "digest": "7618f9d295e5033aaf6115f4e43f3219713ef864eb8ad04e4c9b11574668d3dd",
+      "wild": []
+    },
+    "api-settings-sheet-cells": {
+      "digest": "b65254921fa3848dd68ce7c797f743f0f9734068b474862b3a94d5ab6872634e",
+      "wild": []
+    },
+    "api-tb-import-load-rows": {
+      "digest": "668a98fc6a74822038a1f2825e032470f54f8db293ca6b5b5cae718499c55015",
+      "wild": []
+    },
+    "api-verify-parse-workbook-values": {
+      "digest": "075358cc1d1cb34973dccb5ea1d2c8bfe64142ca4d85a6d3b5b3acdf8446b359",
+      "wild": []
+    },
+    "api-wpd-parse": {
+      "digest": "1a47faa7bafdb1d51230d245d8af4763259bdd5a673b8146917bbef3ea5567ed",
+      "wild": []
+    },
     "build-report": {
       "digest": "3ecdd10184bc24b5745bf9a624a96ceb950fc6049fed68e08eb05a6e9094733f",
       "wild": []
@@ -14,6 +74,18 @@
     },
     "fill-qd": {
       "digest": "d0607695efef168f745b12cff8a1a8e4541de4a69c57b2d1f3701af2ccfc8dea",
+      "wild": []
+    },
+    "patch-0": {
+      "digest": "bf9d6199ff23784390c42f9ea0c120dc81c59aec1da142992b111a3a1283ca0b",
+      "wild": []
+    },
+    "patch-1": {
+      "digest": "55919a8a9bf3daf1b09fe62bda5c5fe8d4a1ac8fe5344eb781868a08a799958a",
+      "wild": []
+    },
+    "patch-2": {
+      "digest": "1a1fe4e9538b9f0580e9c063e3001551bdead84458f79542f10a882b81e4a29b",
       "wild": []
     },
     "scan-0": {

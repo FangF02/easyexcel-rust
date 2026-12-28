@@ -1,0 +1,4 @@
+bin.name = "cli"
+args = ["patch", "2"]
+status.code = 0
+fs.sandbox = true

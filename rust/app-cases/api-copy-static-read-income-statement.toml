@@ -1,0 +1,4 @@
+bin.name = "cli"
+args = ["api", "copy_static.read_income_statement"]
+status.code = 0
+fs.sandbox = true

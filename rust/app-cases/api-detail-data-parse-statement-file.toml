@@ -1,0 +1,4 @@
+bin.name = "cli"
+args = ["api", "detail_data._parse_statement_file"]
+status.code = 0
+fs.sandbox = true

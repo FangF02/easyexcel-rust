@@ -31,6 +31,24 @@
     "scan-12",
     "scan-13",
     "scan-14",
-    "scan-15"
+    "scan-15",
+    "api-wpd-parse",
+    "api-verify-parse-workbook-values",
+    "api-settings-sheet-cells",
+    "api-settings-sheet-cached",
+    "api-settings-detect-sheets",
+    "api-probe-load",
+    "api-detail-data-parse-statement-file",
+    "api-fj-helper-load-grid",
+    "api-copy-static-read-balance-sheet",
+    "api-copy-static-read-income-statement",
+    "api-dossier-sheet-cells",
+    "api-healthcheck-load-book",
+    "api-scan-parse-assign-file",
+    "api-scan-load-cover",
+    "api-tb-import-load-rows",
+    "patch-0",
+    "patch-1",
+    "patch-2"
   ]
 }

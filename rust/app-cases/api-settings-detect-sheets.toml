@@ -1,0 +1,4 @@
+bin.name = "cli"
+args = ["api", "settings.detect_sheets"]
+status.code = 0
+fs.sandbox = true

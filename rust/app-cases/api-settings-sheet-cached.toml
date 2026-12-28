@@ -1,0 +1,4 @@
+bin.name = "cli"
+args = ["api", "settings._sheet_cached"]
+status.code = 0
+fs.sandbox = true

@@ -1,0 +1,4 @@
+bin.name = "cli"
+args = ["api", "verify._parse_workbook_values"]
+status.code = 0
+fs.sandbox = true

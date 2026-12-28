@@ -1,0 +1,4 @@
+bin.name = "cli"
+args = ["api", "scan.parse_assign_file"]
+status.code = 0
+fs.sandbox = true

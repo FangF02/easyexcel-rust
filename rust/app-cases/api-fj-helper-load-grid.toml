@@ -1,0 +1,4 @@
+bin.name = "cli"
+args = ["api", "fj_helper._load_grid"]
+status.code = 0
+fs.sandbox = true
