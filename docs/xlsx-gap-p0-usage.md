@@ -60,3 +60,30 @@
 - insert_rows：值/公式/合并/样式/行高如上面所述。
 
 单元测试：easyexcel-xlsx 540 passed。
+
+## 2026-12-30 第二批：写侧其余差距
+
+xlsx-patch spec 又加了这些字段（同一个 spec 可混用）：
+
+| spec 字段 | 说明 |
+|---|---|
+| `insertCols`: `[{"sheet","atCol","count"}]` | 插列：列右移、公式列引用/合并区/sqref 跟着动、新列复制左邻列样式和列宽 |
+| `deleteRows`: `[{"sheet","atRow","count"}]` | 删行：下面行上移、公式/合并区/sqref 调整（指向删除块内的引用**钳到删除首行**，不是 #REF!，近似） |
+| `freezePanes`: `[{"sheet","rows","cols"}]` | 冻结窗格（0,0 取消冻结） |
+| `pageSetup`: `[{...}]` | orientation/paperSize/scale/fitToWidth/fitToHeight/margins/oddHeader/oddFooter/printArea/printTitlesRows/printTitlesCols |
+| `comments`: `[{"sheet","row","col","text","author","visible"}]` | 批注（行列为 0 基） |
+| `hyperlinks`: `[{"sheet","row","col","address","type":"url"\|"document"\|"email"\|"file"}]` | 超链接 |
+| `images`: `[{"sheet","row","col","file":"/path/pic.png"}]` | 图片 |
+| `stylePatches`: `[{"sheet","cell":"A1","bold":true,"italic":true,"fontSize":14,"fontName":"Arial","fontColor":"FFFF0000","fillColor":"FFFFFF00","horizontal":"center","vertical":"center","wrapText":true,"numberFormat":"0.00"}]` | 在格现有样式上改字体/填充/对齐/数字格式（新 cellXfs 条目） |
+
+新 CLI 子命令：
+
+```
+easyexcel-cli xlsx-encrypt <in.xlsx> <out.xlsx> <password>
+easyexcel-cli xlsx-decrypt <in.xlsx> <out.xlsx> <password>
+```
+
+还修了一个老 bug：worksheet 根节点没有 `xmlns:r` 时（WPS 生成的表），写超链接/
+批注/图片会写出未绑定前缀 → Excel 打不开；现在会自动补 `xmlns:r`。
+
+仍未做：条件格式/数据验证写入、图表 CLI、ArrayFormula 语义。
