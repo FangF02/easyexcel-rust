@@ -2435,6 +2435,257 @@ pub fn shift_defined_names_cols(
     out
 }
 
+/// Declarative data-validation rule for one sqref.
+#[derive(Debug, Clone, Default)]
+pub struct DataValidationSpec {
+    /// Rule type: list / whole / decimal / textLength / date / time / custom.
+    pub kind: String,
+    /// Comparison operator (between, greaterThan …).
+    pub operator: Option<String>,
+    /// First formula (for list: quoted list text or range).
+    pub formula1: Option<String>,
+    /// Second formula (between).
+    pub formula2: Option<String>,
+    /// Allow blank.
+    pub allow_blank: bool,
+    /// Show error message.
+    pub show_error_message: bool,
+    /// Error title.
+    pub error_title: Option<String>,
+    /// Error message text.
+    pub error: Option<String>,
+    /// Show input message.
+    pub show_input_message: bool,
+    /// Input prompt title.
+    pub prompt_title: Option<String>,
+    /// Input prompt text.
+    pub prompt: Option<String>,
+}
+
+impl DataValidationSpec {
+    /// Render the `<dataValidation>` element.
+    #[must_use]
+    pub fn element(&self, sqref: &str) -> String {
+        let mut tag = format!("<dataValidation type=\"{}\"", escape_xml(&self.kind));
+        if let Some(operator) = &self.operator {
+            let _ = write!(tag, " operator=\"{}\"", escape_xml(operator));
+        }
+        if self.allow_blank {
+            tag.push_str(" allowBlank=\"1\"");
+        }
+        tag.push_str(if self.show_error_message { " showErrorMessage=\"1\"" } else { " showErrorMessage=\"0\"" });
+        tag.push_str(if self.show_input_message { " showInputMessage=\"1\"" } else { " showInputMessage=\"0\"" });
+        if let Some(title) = &self.error_title {
+            let _ = write!(tag, " errorTitle=\"{}\"", escape_xml(title));
+        }
+        if let Some(error) = &self.error {
+            let _ = write!(tag, " error=\"{}\"", escape_xml(error));
+        }
+        if let Some(title) = &self.prompt_title {
+            let _ = write!(tag, " promptTitle=\"{}\"", escape_xml(title));
+        }
+        if let Some(prompt) = &self.prompt {
+            let _ = write!(tag, " prompt=\"{}\"", escape_xml(prompt));
+        }
+        let _ = write!(tag, " sqref=\"{}\">", escape_xml(sqref));
+        if let Some(formula1) = &self.formula1 {
+            let _ = write!(tag, "<formula1>{}</formula1>", escape_xml(formula1));
+        }
+        if let Some(formula2) = &self.formula2 {
+            let _ = write!(tag, "<formula2>{}</formula2>", escape_xml(formula2));
+        }
+        tag.push_str("</dataValidation>");
+        tag
+    }
+}
+
+/// Declarative conditional-format rule for one sqref.
+#[derive(Debug, Clone, Default)]
+pub struct ConditionalFormatSpec {
+    /// Rule type (cellIs, expression …).
+    pub kind: String,
+    /// Operator for cellIs.
+    pub operator: Option<String>,
+    /// Rule formula(s).
+    pub formulas: Vec<String>,
+    /// Differential style fill colour (ARGB/RGB).
+    pub fill_color: Option<String>,
+    /// Differential style font colour.
+    pub font_color: Option<String>,
+    /// Differential style bold.
+    pub bold: bool,
+}
+
+fn insert_before_worksheet_anchor(xml: &str, block: &str, anchors: &[&str]) -> Result<String> {
+    let mut best: Option<usize> = None;
+    for anchor in anchors {
+        if let Some(position) = xml.find(anchor) {
+            best = Some(match best {
+                Some(current) => current.min(position),
+                None => position,
+            });
+        }
+    }
+    let at = best.unwrap_or(xml.len());
+    Ok(format!("{}{}{}", &xml[..at], block, &xml[at..]))
+}
+
+/// Append a `<dataValidation>` element to the worksheet's `<dataValidations>`
+/// container (creating it in schema position when missing) and fix `count`.
+///
+/// # Errors
+///
+/// Returns an error when the dataValidations markup is malformed.
+pub fn append_data_validation(xml: &str, element: &str) -> Result<String> {
+    if let Some(start) = xml.find("<dataValidations") {
+        let tag_end = xml[start..]
+            .find('>')
+            .map(|offset| start + offset + 1)
+            .ok_or_else(|| Error::Xlsx("malformed dataValidations element".to_owned()))?;
+        if xml[start..tag_end].ends_with("/>") {
+            let head = format!("{}>", xml[start..tag_end].trim_end_matches("/>"));
+            let block = format!("{head}{element}</dataValidations>");
+            return Ok(format!("{}{}{}", &xml[..start], block, &xml[tag_end..]));
+        }
+        let close = xml[tag_end..]
+            .find("</dataValidations>")
+            .map(|offset| tag_end + offset)
+            .ok_or_else(|| Error::Xlsx("malformed dataValidations element".to_owned()))?;
+        let mut updated = format!("{}{}{}", &xml[..close], element, &xml[close..]);
+        let count = updated[start..].matches("<dataValidation ").count();
+        let opening = &updated[start..tag_end];
+        let new_opening = upsert_attribute(opening, "count", &count.to_string());
+        updated.replace_range(start..tag_end, &new_opening);
+        return Ok(updated);
+    }
+    let block = format!("<dataValidations count=\"1\">{element}</dataValidations>");
+    insert_before_worksheet_anchor(
+        xml,
+        &block,
+        &[
+            "<hyperlinks", "<printOptions", "<pageMargins", "<pageSetup", "<headerFooter",
+            "<drawing", "<legacyDrawing", "<extLst", "</worksheet>",
+        ],
+    )
+}
+
+/// Append a `<conditionalFormatting>` block (one rule) to worksheet XML.
+///
+/// # Errors
+///
+/// Returns an error when the worksheet markup is malformed.
+pub fn append_conditional_formatting(
+    xml: &str,
+    sqref: &str,
+    rule_kind: &str,
+    operator: Option<&str>,
+    formulas: &[String],
+    dxf_id: Option<u32>,
+) -> Result<String> {
+    let mut priority = 1u32;
+    let mut search = 0usize;
+    while let Some(relative) = xml[search..].find("<cfRule") {
+        let start = search + relative;
+        let Some(tag_end) = xml[start..].find('>').map(|offset| start + offset + 1) else {
+            break;
+        };
+        if let Some(value) = attribute_value(&xml[start..tag_end], "priority")
+            .and_then(|value| value.parse::<u32>().ok())
+        {
+            priority = priority.max(value + 1);
+        }
+        search = tag_end;
+    }
+    let mut rule = format!("<cfRule type=\"{}\"", escape_xml(rule_kind));
+    if let Some(dxf_id) = dxf_id {
+        let _ = write!(rule, " dxfId=\"{dxf_id}\"");
+    }
+    let _ = write!(rule, " priority=\"{priority}\"");
+    if let Some(operator) = operator {
+        let _ = write!(rule, " operator=\"{}\"", escape_xml(operator));
+    }
+    rule.push('>');
+    for formula in formulas {
+        let _ = write!(rule, "<formula>{}</formula>", escape_xml(formula));
+    }
+    rule.push_str("</cfRule>");
+    let block = format!(
+        "<conditionalFormatting sqref=\"{}\">{rule}</conditionalFormatting>",
+        escape_xml(sqref)
+    );
+    insert_before_worksheet_anchor(
+        xml,
+        &block,
+        &[
+            "<dataValidations", "<hyperlinks", "<printOptions", "<pageMargins",
+            "<pageSetup", "<headerFooter", "<drawing", "<legacyDrawing", "<extLst",
+            "</worksheet>",
+        ],
+    )
+}
+
+/// Return `(ref, formula)` for every array-formula group (`<f t="array" ref="…">`).
+#[must_use]
+pub fn array_formula_groups(xml: &str) -> Vec<(String, String)> {
+    let mut groups = Vec::new();
+    let mut cursor = 0usize;
+    while let Some(relative) = xml[cursor..].find("<f") {
+        let start = cursor + relative;
+        let next = xml.as_bytes().get(start + 2).copied();
+        if !matches!(next, Some(b' ' | b'>' | b'/' | b'\t' | b'\n' | b'\r')) {
+            cursor = start + 2;
+            continue;
+        }
+        let Some(tag_end) = xml[start..].find('>').map(|offset| start + offset + 1) else {
+            break;
+        };
+        let tag = &xml[start..tag_end];
+        if attribute_value(tag, "t") == Some("array") {
+            let reference = attribute_value(tag, "ref").unwrap_or("").to_owned();
+            let text = if tag.ends_with("/>") {
+                String::new()
+            } else {
+                xml[tag_end..]
+                    .find("</f>")
+                    .map(|offset| xml[tag_end..tag_end + offset].to_owned())
+                    .unwrap_or_default()
+            };
+            groups.push((reference, text));
+        }
+        cursor = tag_end;
+    }
+    groups
+}
+
+/// Turn the `<f>` element inside `cell_ref` into an array formula with `sqref`.
+///
+/// # Errors
+///
+/// Returns an error when the cell or its formula element cannot be found.
+pub fn mark_array_formula(xml: &str, cell_ref: &str, sqref: &str) -> Result<String> {
+    for (start, end, cell) in all_cells(xml) {
+        if attribute_value(cell, "r") == Some(cell_ref) {
+            let Some(fstart) = cell.find("<f") else {
+                return Err(Error::Xlsx(format!("cell {cell_ref} has no formula element")));
+            };
+            let Some(ftag_end) = cell[fstart..].find('>').map(|offset| fstart + offset + 1) else {
+                return Err(Error::Xlsx("malformed formula element".to_owned()));
+            };
+            let ftag = &cell[fstart..ftag_end];
+            let mut new_tag = if ftag.ends_with("/>") {
+                format!("{}>", ftag.trim_end_matches("/>").trim_end())
+            } else {
+                ftag.to_owned()
+            };
+            new_tag = upsert_attribute(&new_tag, "t", "array");
+            new_tag = upsert_attribute(&new_tag, "ref", sqref);
+            let new_cell = format!("{}{}{}", &cell[..fstart], new_tag, &cell[ftag_end..]);
+            return Ok(format!("{}{}{}", &xml[..start], new_cell, &xml[end..]));
+        }
+    }
+    Err(Error::Xlsx(format!("cell {cell_ref} not found")))
+}
+
 #[cfg(test)]
 mod tcv_trm_tests {
     use super::*;

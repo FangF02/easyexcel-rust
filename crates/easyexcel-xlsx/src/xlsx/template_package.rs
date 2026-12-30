@@ -16,12 +16,15 @@ use super::package::{relationship_part_name, resolve_target};
 use super::template_fill::{
     TemplateComment, TemplateHyperlink, TemplateHyperlinkType, TemplateImage, TemplateImageMovement,
 };
-use super::template_styles::{apply_style_patch, merge_compiled_styles, merge_compiled_styles_onto, StylePatch};
+use super::template_styles::{append_dxf, apply_style_patch, merge_compiled_styles, merge_compiled_styles_onto, StylePatch};
 use super::template_xml::{
     TemplateCellValue, TemplateMergeRange, append_sparse_rows, apply_column_widths,
     apply_freeze_panes, apply_full_calc_on_load, apply_header_footer, apply_merge_ranges,
     apply_page_margins, apply_page_setup_attrs, apply_row_heights, apply_sheet_protection, absolutize_a1_range,
-    attribute_value, cell_style_index, delete_defined_names_rows, delete_qualified_formula_references,
+    append_conditional_formatting, append_data_validation, array_formula_groups,
+    attribute_value, cell_style_index, mark_array_formula, parse_cell_reference,
+    delete_defined_names_rows, delete_qualified_formula_references, ConditionalFormatSpec,
+    DataValidationSpec,
     delete_rows_in_sheet_xml, escape_xml, insert_cols_in_sheet_xml, insert_rows_in_sheet_xml,
     remove_merge_ranges, set_cell_style_index, set_cell_value, shift_defined_names_rows,
     shift_qualified_formula_references, shift_qualified_formula_references_cols,
@@ -560,6 +563,105 @@ impl OoxmlTemplatePackage {
         let updated_sheet = set_cell_style_index(&sheet_xml, cell, new_index)?;
         self.entry_mut(&path)?.bytes = updated_sheet.into_bytes();
         Ok(new_index)
+    }
+
+    /// 把 `sqref` 区域设置成数组公式：左上格写 `<f t="array" ref="sqref">公式</f>`。
+    ///
+    /// # Errors
+    ///
+    /// 工作表不存在或 XML 异常时返回错误。
+    pub fn set_array_formula(&mut self, sheet_name: &str, sqref: &str, formula: &str) -> Result<()> {
+        let top_left = sqref.split(':').next().unwrap_or(sqref).trim().to_owned();
+        let path = self.worksheet_path_by_name(sheet_name)?;
+        let (column, row) = parse_cell_reference(&top_left)
+            .ok_or_else(|| Error::Xlsx(format!("bad array formula reference {sqref}")))?;
+        self.set_cell(
+            sheet_name,
+            u32::try_from(row.saturating_sub(1)).unwrap_or(0),
+            u16::try_from(column.saturating_sub(1)).unwrap_or(0),
+            &TemplateCellValue::Formula(formula.trim_start_matches('=').to_owned()),
+        )?;
+        let xml = self.entry_xml(&path)?;
+        let updated = mark_array_formula(&xml, &top_left, sqref)?;
+        self.entry_mut(&path)?.bytes = updated.into_bytes();
+        Ok(())
+    }
+
+    /// 返回工作表中所有数组公式组 `(ref, formula)`。
+    ///
+    /// # Errors
+    ///
+    /// 工作表不存在或 XML 异常时返回错误。
+    pub fn array_formulas(&self, sheet_name: &str) -> Result<Vec<(String, String)>> {
+        let path = self.worksheet_path_by_name(sheet_name)?;
+        let xml = self.entry_xml(&path)?;
+        Ok(array_formula_groups(&xml))
+    }
+
+    /// 给工作表加一条数据验证（列表/整数/小数/文本长度/日期/自定义…）。
+    ///
+    /// # Errors
+    ///
+    /// 工作表不存在或 XML 异常时返回错误。
+    pub fn add_data_validation(&mut self, sheet_name: &str, sqref: &str, spec: &DataValidationSpec) -> Result<()> {
+        let path = self.worksheet_path_by_name(sheet_name)?;
+        let xml = self.entry_xml(&path)?;
+        let element = spec.element(sqref);
+        let updated = append_data_validation(&xml, &element)?;
+        self.entry_mut(&path)?.bytes = updated.into_bytes();
+        Ok(())
+    }
+
+    /// 给工作表加一条条件格式规则（cellIs / expression 等），可带 dxf 样式。
+    ///
+    /// # Errors
+    ///
+    /// 工作表不存在或 XML 异常时返回错误。
+    pub fn add_conditional_format(
+        &mut self,
+        sheet_name: &str,
+        sqref: &str,
+        spec: &ConditionalFormatSpec,
+    ) -> Result<()> {
+        let path = self.worksheet_path_by_name(sheet_name)?;
+        let xml = self.entry_xml(&path)?;
+        let needs_dxf = spec.fill_color.is_some() || spec.font_color.is_some() || spec.bold;
+        let dxf_id = if needs_dxf {
+            let mut dxf = String::from("<dxf>");
+            if spec.font_color.is_some() || spec.bold {
+                dxf.push_str("<font>");
+                if spec.bold {
+                    dxf.push_str("<b/>");
+                }
+                if let Some(color) = &spec.font_color {
+                    let argb = if color.len() == 6 { format!("FF{color}") } else { color.clone() };
+                    dxf.push_str(&format!("<color rgb=\"{argb}\"/>"));
+                }
+                dxf.push_str("</font>");
+            }
+            if let Some(color) = &spec.fill_color {
+                let argb = if color.len() == 6 { format!("FF{color}") } else { color.clone() };
+                dxf.push_str(&format!("<fill><patternFill patternType=\"solid\"><bgColor rgb=\"{argb}\"/></patternFill></fill>"));
+            }
+            dxf.push_str("</dxf>");
+            let styles_index = entry_index(&self.entries, STYLES_PATH)?;
+            let styles_xml = entry_string(&self.entries[styles_index])?;
+            let (new_styles, index) = append_dxf(&styles_xml, &dxf)?;
+            self.entries[styles_index].bytes = new_styles.into_bytes();
+            Some(index)
+        } else {
+            None
+        };
+        let updated = append_conditional_formatting(
+            &xml,
+            sqref,
+            &spec.kind,
+            spec.operator.as_deref(),
+            &spec.formulas,
+            dxf_id,
+        )?;
+        self.entry_mut(&path)?.bytes = updated.into_bytes();
+        Ok(())
     }
 
     /// Excel 语义的「插入工作表列」（xlsx）：`at_col`（0 基）及右侧的列右移

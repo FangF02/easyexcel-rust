@@ -16,11 +16,13 @@ use easyexcel_model::model::styles::{CellStyle, Color, FillPattern};
 use easyexcel_model::model::styles::{BorderStyle, Borders, HAlign, VAlign};
 use easyexcel_model::model::{
     Cell, CellError, CellRange, CellValue, MergeRange, ColInfo, FrozenPanes, RowInfo, Sheet, Visibility, Workbook,
+    ChartMutation, ChartRange, ChartSeries, ChartType,
 };
 use easyexcel_xlsx::xlsx::template_xml::TemplateCellValue;
 use easyexcel_xlsx::OoxmlTemplatePackage;
 use easyexcel_xlsx::{TemplateComment, TemplateHyperlink, TemplateHyperlinkType, TemplateImage};
 use easyexcel_xlsx::xlsx::template_styles::StylePatch;
+use easyexcel_xlsx::xlsx::template_xml::{ConditionalFormatSpec, DataValidationSpec};
 use serde_json::{json, Map, Value};
 
 fn main() -> ExitCode {
@@ -107,6 +109,19 @@ fn main() -> ExitCode {
                 return ExitCode::from(2);
             };
             match decrypt_xlsx(Path::new(src), Path::new(dst), password) {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(e) => {
+                    eprintln!("easyexcel-cli: {e}");
+                    ExitCode::from(1)
+                }
+            }
+        }
+        "xlsx-array-formulas" => {
+            let Some(path) = args.get(1) else {
+                eprintln!("usage: easyexcel-cli xlsx-array-formulas <file.xlsx>");
+                return ExitCode::from(2);
+            };
+            match dump_array_formulas(Path::new(path)) {
                 Ok(()) => ExitCode::SUCCESS,
                 Err(e) => {
                     eprintln!("easyexcel-cli: {e}");
@@ -410,6 +425,46 @@ fn patch_cell_value(op: &Value) -> Result<TemplateCellValue, String> {
     Ok(v)
 }
 
+fn parse_chart_range(text: &str, default_sheet: &str) -> Result<ChartRange, String> {
+    let (sheet, reference) = if let Some(index) = text.rfind('!') {
+        let mut name = text[..index].trim().to_owned();
+        if name.starts_with('\'') && name.ends_with('\'') && name.len() >= 2 {
+            name = name[1..name.len() - 1].replace("''", "'");
+        }
+        (name, text[index + 1..].to_owned())
+    } else {
+        (default_sheet.to_owned(), text.to_owned())
+    };
+    let reference = reference.replace('$', "");
+    let mut parts = reference.split(':');
+    let first = parts.next().unwrap_or("").trim();
+    let last = parts.next().unwrap_or(first).trim();
+    let first_addr = CellAddress::parse_a1(first).ok_or_else(|| format!("bad chart range {text:?}"))?;
+    let last_addr = CellAddress::parse_a1(last).ok_or_else(|| format!("bad chart range {text:?}"))?;
+    Ok(ChartRange::new(sheet, first_addr.row, first_addr.col as u16, last_addr.row, last_addr.col as u16))
+}
+
+fn dump_array_formulas(path: &Path) -> Result<(), String> {
+    let bytes = std::fs::read(path).map_err(|e| format!("read {}: {e}", path.display()))?;
+    let pkg = OoxmlTemplatePackage::from_bytes(&bytes).map_err(|e| format!("open {}: {e}", path.display()))?;
+    let names = pkg.sheet_names().map_err(|e| e.to_string())?;
+    let mut sheets: Vec<Value> = Vec::new();
+    for name in names {
+        let groups = pkg.array_formulas(&name).map_err(|e| e.to_string())?;
+        if groups.is_empty() {
+            continue;
+        }
+        let formulas: Vec<Value> = groups
+            .iter()
+            .map(|(reference, formula)| json!({"ref": reference, "formula": formula}))
+            .collect();
+        sheets.push(json!({"name": name, "arrayFormulas": formulas}));
+    }
+    let value = json!({"sheets": sheets});
+    println!("{}", serde_json::to_string(&value).map_err(|e| e.to_string())?);
+    Ok(())
+}
+
 fn encrypt_xlsx(src: &Path, dst: &Path, password: &str) -> Result<(), String> {
     let plaintext = std::fs::read(src).map_err(|e| format!("read {}: {e}", src.display()))?;
     if !plaintext.starts_with(b"PK") {
@@ -530,6 +585,109 @@ fn patch_xlsx(src: &Path, dst: &Path, spec: &Path) -> Result<(), String> {
                 .ok_or_else(|| format!("styleCopies[{i}]: missing to"))?;
             pkg.copy_cell_styles(sheet, from, &to)
                 .map_err(|e| format!("styleCopies[{i}] ({sheet} {from}): {e}"))?;
+        }
+    }
+    if let Some(afs) = doc.get("arrayFormulas").and_then(Value::as_array) {
+        for (i, a) in afs.iter().enumerate() {
+            let sheet = a.get("sheet").and_then(Value::as_str).ok_or_else(|| format!("arrayFormulas[{i}]: missing sheet"))?;
+            let sqref = a.get("sqref").and_then(Value::as_str).ok_or_else(|| format!("arrayFormulas[{i}]: missing sqref"))?;
+            let formula = a.get("formula").and_then(Value::as_str).ok_or_else(|| format!("arrayFormulas[{i}]: missing formula"))?;
+            pkg.set_array_formula(sheet, sqref, formula)
+                .map_err(|e| format!("arrayFormulas[{i}] ({sheet} {sqref}): {e}"))?;
+        }
+    }
+    if let Some(charts) = doc.get("charts").and_then(Value::as_array) {
+        for (i, c) in charts.iter().enumerate() {
+            let sheet = c.get("sheet").and_then(Value::as_str).ok_or_else(|| format!("charts[{i}]: missing sheet"))?;
+            let chart_type = match c.get("type").and_then(Value::as_str).unwrap_or("bar") {
+                "bar" => ChartType::Bar,
+                "line" => ChartType::Line,
+                "pie" => ChartType::Pie,
+                other => return Err(format!("charts[{i}]: unknown type {other:?}")),
+            };
+            let anchor = c.get("anchor").and_then(Value::as_object);
+            let num = |key: &str, default: u64| -> u64 {
+                anchor.and_then(|a| a.get(key)).and_then(Value::as_u64).unwrap_or(default)
+            };
+            let first_row = num("firstRow", 0) as u32;
+            let first_column = num("firstColumn", 0) as u16;
+            let last_row = num("lastRow", 20) as u32;
+            let last_column = num("lastColumn", 8) as u16;
+            let mut mutation = ChartMutation::new(sheet, chart_type, first_row, first_column, last_row, last_column);
+            if let Some(title) = c.get("title").and_then(Value::as_str) {
+                mutation = mutation.with_title(title);
+            }
+            let series = c.get("series").and_then(Value::as_array).ok_or_else(|| format!("charts[{i}]: missing series"))?;
+            for (j, s) in series.iter().enumerate() {
+                let values = s.get("values").and_then(Value::as_str).ok_or_else(|| format!("charts[{i}].series[{j}]: missing values"))?;
+                let mut cs = ChartSeries::new(parse_chart_range(values, sheet).map_err(|e| format!("charts[{i}].series[{j}]: {e}"))?);
+                if let Some(name) = s.get("name").and_then(Value::as_str) {
+                    cs = cs.with_name(name);
+                }
+                if let Some(categories) = s.get("categories").and_then(Value::as_str) {
+                    cs = cs.with_categories(parse_chart_range(categories, sheet).map_err(|e| format!("charts[{i}].series[{j}]: {e}"))?);
+                }
+                mutation = mutation.with_series(cs);
+            }
+            let mut compiled = easyexcel_xlsx::xlsx::generation::new_workbook();
+            easyexcel_xlsx::xlsx::generation::create_worksheet(&mut compiled, sheet, false)
+                .map_err(|e| format!("charts[{i}]: create worksheet: {e}"))?;
+            easyexcel_xlsx::xlsx::generation::add_chart(&mut compiled, &mutation)
+                .map_err(|e| format!("charts[{i}]: add chart: {e}"))?;
+            let bytes = easyexcel_xlsx::xlsx::generation::serialize_workbook(&mut compiled)
+                .map_err(|e| format!("charts[{i}]: serialize: {e}"))?;
+            pkg.import_chart(&bytes, sheet)
+                .map_err(|e| format!("charts[{i}] ({sheet}): import chart: {e}"))?;
+        }
+    }
+    if let Some(dvs) = doc.get("dataValidations").and_then(Value::as_array) {
+        for (i, d) in dvs.iter().enumerate() {
+            let sheet = d.get("sheet").and_then(Value::as_str).ok_or_else(|| format!("dataValidations[{i}]: missing sheet"))?;
+            let sqref = d.get("sqref").and_then(Value::as_str).ok_or_else(|| format!("dataValidations[{i}]: missing sqref"))?;
+            let formula1 = if let Some(items) = d.get("items").and_then(Value::as_array) {
+                let joined = items.iter().filter_map(Value::as_str).collect::<Vec<_>>().join(",");
+                Some(format!("\"{joined}\""))
+            } else {
+                d.get("formula1").and_then(Value::as_str).map(str::to_owned)
+            };
+            let spec = DataValidationSpec {
+                kind: d.get("type").and_then(Value::as_str).unwrap_or("list").to_owned(),
+                operator: d.get("operator").and_then(Value::as_str).map(str::to_owned),
+                formula1,
+                formula2: d.get("formula2").and_then(Value::as_str).map(str::to_owned),
+                allow_blank: d.get("allowBlank").and_then(Value::as_bool).unwrap_or(true),
+                show_error_message: d.get("showErrorMessage").and_then(Value::as_bool).unwrap_or(true),
+                error_title: d.get("errorTitle").and_then(Value::as_str).map(str::to_owned),
+                error: d.get("error").and_then(Value::as_str).map(str::to_owned),
+                show_input_message: d.get("showInputMessage").and_then(Value::as_bool).unwrap_or(false),
+                prompt_title: d.get("promptTitle").and_then(Value::as_str).map(str::to_owned),
+                prompt: d.get("prompt").and_then(Value::as_str).map(str::to_owned),
+            };
+            pkg.add_data_validation(sheet, sqref, &spec)
+                .map_err(|e| format!("dataValidations[{i}] ({sheet} {sqref}): {e}"))?;
+        }
+    }
+    if let Some(cfs) = doc.get("conditionalFormats").and_then(Value::as_array) {
+        for (i, c) in cfs.iter().enumerate() {
+            let sheet = c.get("sheet").and_then(Value::as_str).ok_or_else(|| format!("conditionalFormats[{i}]: missing sheet"))?;
+            let sqref = c.get("sqref").and_then(Value::as_str).ok_or_else(|| format!("conditionalFormats[{i}]: missing sqref"))?;
+            let formulas: Vec<String> = if let Some(arr) = c.get("formulas").and_then(Value::as_array) {
+                arr.iter().filter_map(Value::as_str).map(str::to_owned).collect()
+            } else if let Some(s) = c.get("formula").and_then(Value::as_str) {
+                vec![s.to_owned()]
+            } else {
+                Vec::new()
+            };
+            let spec = ConditionalFormatSpec {
+                kind: c.get("type").and_then(Value::as_str).unwrap_or("cellIs").to_owned(),
+                operator: c.get("operator").and_then(Value::as_str).map(str::to_owned),
+                formulas,
+                fill_color: c.get("fillColor").and_then(Value::as_str).map(str::to_owned),
+                font_color: c.get("fontColor").and_then(Value::as_str).map(str::to_owned),
+                bold: c.get("bold").and_then(Value::as_bool).unwrap_or(false),
+            };
+            pkg.add_conditional_format(sheet, sqref, &spec)
+                .map_err(|e| format!("conditionalFormats[{i}] ({sheet} {sqref}): {e}"))?;
         }
     }
     if let Some(patches) = doc.get("stylePatches").and_then(Value::as_array) {

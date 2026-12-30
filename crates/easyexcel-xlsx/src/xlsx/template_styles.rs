@@ -632,6 +632,58 @@ pub fn apply_style_patch(
     Ok((xml, new_index))
 }
 
+/// Append a differential style (`<dxf>`) to styles.xml; returns the new dxf index.
+///
+/// # Errors
+///
+/// Returns an error when styles.xml is malformed.
+pub fn append_dxf(styles_xml: &str, dxf: &str) -> Result<(String, u32)> {
+    let Some(start) = styles_xml.find("<dxfs") else {
+        let close = styles_xml
+            .rfind("</styleSheet>")
+            .ok_or_else(|| Error::Xlsx("styles.xml has no styleSheet end tag".to_owned()))?;
+        let updated = format!(
+            "{}<dxfs count=\"1\">{dxf}</dxfs>{}",
+            &styles_xml[..close],
+            &styles_xml[close..]
+        );
+        return Ok((updated, 0));
+    };
+    let tag_end = styles_xml[start..]
+        .find('>')
+        .map(|offset| start + offset + 1)
+        .ok_or_else(|| Error::Xlsx("malformed dxfs element".to_owned()))?;
+    if styles_xml[start..tag_end].ends_with("/>") {
+        let mut opening = styles_xml[start..tag_end].trim_end_matches("/>").to_owned();
+        opening.push('>');
+        opening = opening.replace("<dxfs", "<dxfs count=\"1\"");
+        let updated = format!(
+            "{}{}{}</dxfs>{}",
+            &styles_xml[..start],
+            opening,
+            dxf,
+            &styles_xml[tag_end..]
+        );
+        return Ok((updated, 0));
+    }
+    let close = styles_xml[tag_end..]
+        .find("</dxfs>")
+        .map(|offset| tag_end + offset)
+        .ok_or_else(|| Error::Xlsx("malformed dxfs element".to_owned()))?;
+    let count = extract_elements(&styles_xml[tag_end..close], "dxf").len();
+    let mut opening = styles_xml[start..tag_end].to_owned();
+    set_count_attribute(&mut opening, count + 1)?;
+    let updated = format!(
+        "{}{}{}{}{}",
+        &styles_xml[..start],
+        opening,
+        &styles_xml[tag_end..close],
+        dxf,
+        &styles_xml[close..]
+    );
+    Ok((updated, count as u32))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
