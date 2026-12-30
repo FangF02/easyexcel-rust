@@ -21,9 +21,11 @@ use super::template_xml::{
     TemplateCellValue, TemplateMergeRange, append_sparse_rows, apply_column_widths,
     apply_freeze_panes, apply_full_calc_on_load, apply_header_footer, apply_merge_ranges,
     apply_page_margins, apply_page_setup_attrs, apply_row_heights, apply_sheet_protection, absolutize_a1_range,
-    attribute_value, cell_style_index, escape_xml, insert_rows_in_sheet_xml,
+    attribute_value, cell_style_index, delete_defined_names_rows, delete_qualified_formula_references,
+    delete_rows_in_sheet_xml, escape_xml, insert_cols_in_sheet_xml, insert_rows_in_sheet_xml,
     remove_merge_ranges, set_cell_style_index, set_cell_value, shift_defined_names_rows,
-    shift_qualified_formula_references, worksheet_max_row,
+    shift_qualified_formula_references, shift_qualified_formula_references_cols,
+    shift_defined_names_cols, worksheet_max_row,
 };
 
 const WORKBOOK_PATH: &str = "xl/workbook.xml";
@@ -538,6 +540,89 @@ impl OoxmlTemplatePackage {
         let xml = self.entry_xml(&path)?;
         let updated = apply_freeze_panes(&xml, rows, cols)?;
         self.entry_mut(&path)?.bytes = updated.into_bytes();
+        Ok(())
+    }
+
+    /// Excel 语义的「插入工作表列」（xlsx）：`at_col`（0 基）及右侧的列右移
+    /// `count` 列，公式/合并区/sqref/定义名称的列引用跟着调整，新列复制左邻列
+    /// 的单元格样式与列宽。
+    ///
+    /// # Errors
+    ///
+    /// 工作表不存在或 XML 结构异常时返回错误。
+    pub fn insert_cols(&mut self, sheet_name: &str, at_col: u32, count: u32) -> Result<()> {
+        if count == 0 {
+            return Ok(());
+        }
+        let path = self.worksheet_path_by_name(sheet_name)?;
+        let start_col_1 = at_col.saturating_add(1);
+        let xml = self.entry_xml(&path)?;
+        let updated = insert_cols_in_sheet_xml(&xml, at_col, count, sheet_name)?;
+        self.entry_mut(&path)?.bytes = updated.into_bytes();
+        let other_paths: Vec<String> = self
+            .entries
+            .iter()
+            .filter(|entry| {
+                let name = entry.name.to_ascii_lowercase();
+                name.starts_with("xl/worksheets/") && name.ends_with(".xml")
+            })
+            .map(|entry| entry.name.clone())
+            .filter(|name| name != &path)
+            .collect();
+        for other in other_paths {
+            let other_xml = self.entry_xml(&other)?;
+            let shifted = shift_qualified_formula_references_cols(&other_xml, sheet_name, start_col_1, count);
+            if shifted != other_xml {
+                self.entry_mut(&other)?.bytes = shifted.into_bytes();
+            }
+        }
+        let workbook_index = entry_index(&self.entries, WORKBOOK_PATH)?;
+        let workbook_xml = entry_string(&self.entries[workbook_index])?;
+        let shifted_workbook = shift_defined_names_cols(&workbook_xml, sheet_name, start_col_1, count);
+        if shifted_workbook != workbook_xml {
+            self.entries[workbook_index].bytes = shifted_workbook.into_bytes();
+        }
+        Ok(())
+    }
+
+    /// Excel 语义的「删除工作表行」（xlsx）：删除 `at_row`（0 基）起的 `count` 行，
+    /// 下面的行上移，公式/合并区/sqref/定义名称跟着调整。
+    ///
+    /// # Errors
+    ///
+    /// 工作表不存在或 XML 结构异常时返回错误。
+    pub fn delete_rows(&mut self, sheet_name: &str, at_row: u32, count: u32) -> Result<()> {
+        if count == 0 {
+            return Ok(());
+        }
+        let path = self.worksheet_path_by_name(sheet_name)?;
+        let start_row_1 = at_row.saturating_add(1);
+        let xml = self.entry_xml(&path)?;
+        let updated = delete_rows_in_sheet_xml(&xml, at_row, count, sheet_name)?;
+        self.entry_mut(&path)?.bytes = updated.into_bytes();
+        let other_paths: Vec<String> = self
+            .entries
+            .iter()
+            .filter(|entry| {
+                let name = entry.name.to_ascii_lowercase();
+                name.starts_with("xl/worksheets/") && name.ends_with(".xml")
+            })
+            .map(|entry| entry.name.clone())
+            .filter(|name| name != &path)
+            .collect();
+        for other in other_paths {
+            let other_xml = self.entry_xml(&other)?;
+            let shifted = delete_qualified_formula_references(&other_xml, sheet_name, start_row_1, count);
+            if shifted != other_xml {
+                self.entry_mut(&other)?.bytes = shifted.into_bytes();
+            }
+        }
+        let workbook_index = entry_index(&self.entries, WORKBOOK_PATH)?;
+        let workbook_xml = entry_string(&self.entries[workbook_index])?;
+        let shifted_workbook = delete_defined_names_rows(&workbook_xml, sheet_name, start_row_1, count);
+        if shifted_workbook != workbook_xml {
+            self.entries[workbook_index].bytes = shifted_workbook.into_bytes();
+        }
         Ok(())
     }
 

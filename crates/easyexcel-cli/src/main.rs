@@ -87,6 +87,32 @@ fn main() -> ExitCode {
                 }
             }
         }
+        "xlsx-encrypt" => {
+            let (Some(src), Some(dst), Some(password)) = (args.get(1), args.get(2), args.get(3)) else {
+                eprintln!("usage: easyexcel-cli xlsx-encrypt <in.xlsx> <out.xlsx> <password>");
+                return ExitCode::from(2);
+            };
+            match encrypt_xlsx(Path::new(src), Path::new(dst), password) {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(e) => {
+                    eprintln!("easyexcel-cli: {e}");
+                    ExitCode::from(1)
+                }
+            }
+        }
+        "xlsx-decrypt" => {
+            let (Some(src), Some(dst), Some(password)) = (args.get(1), args.get(2), args.get(3)) else {
+                eprintln!("usage: easyexcel-cli xlsx-decrypt <in.xlsx> <out.xlsx> <password>");
+                return ExitCode::from(2);
+            };
+            match decrypt_xlsx(Path::new(src), Path::new(dst), password) {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(e) => {
+                    eprintln!("easyexcel-cli: {e}");
+                    ExitCode::from(1)
+                }
+            }
+        }
         "xlsx-dump" => {
             let pretty = args.iter().any(|a| a == "--pretty");
             let Some(path) = args.iter().skip(1).find(|a| !a.starts_with("--")) else {
@@ -383,12 +409,50 @@ fn patch_cell_value(op: &Value) -> Result<TemplateCellValue, String> {
     Ok(v)
 }
 
+fn encrypt_xlsx(src: &Path, dst: &Path, password: &str) -> Result<(), String> {
+    let plaintext = std::fs::read(src).map_err(|e| format!("read {}: {e}", src.display()))?;
+    if !plaintext.starts_with(b"PK") {
+        return Err(format!("{} is not a plaintext xlsx (zip) file", src.display()));
+    }
+    let mut writer = std::io::Cursor::new(Vec::new());
+    easyexcel_xlsx::xlsx::encrypt_package_to(&plaintext, password, &mut writer)
+        .map_err(|e| format!("encrypt {}: {e}", dst.display()))?;
+    std::fs::write(dst, writer.into_inner())
+        .map_err(|e| format!("write {}: {e}", dst.display()))?;
+    Ok(())
+}
+
+fn decrypt_xlsx(src: &Path, dst: &Path, password: &str) -> Result<(), String> {
+    let bytes = easyexcel_xlsx::xlsx::decrypt_file(src, password)
+        .map_err(|e| format!("decrypt {}: {e}", src.display()))?;
+    std::fs::write(dst, bytes).map_err(|e| format!("write {}: {e}", dst.display()))?;
+    Ok(())
+}
+
 fn patch_xlsx(src: &Path, dst: &Path, spec: &Path) -> Result<(), String> {
     let bytes = std::fs::read(src).map_err(|e| format!("read {}: {e}", src.display()))?;
     let mut pkg = OoxmlTemplatePackage::from_bytes(&bytes)
         .map_err(|e| format!("open template package: {e}"))?;
     let text = std::fs::read_to_string(spec).map_err(|e| format!("read spec {}: {e}", spec.display()))?;
     let doc: Value = serde_json::from_str(&text).map_err(|e| format!("parse spec: {e}"))?;
+    if let Some(cols) = doc.get("insertCols").and_then(Value::as_array) {
+        for (i, r) in cols.iter().enumerate() {
+            let sheet = r.get("sheet").and_then(Value::as_str).ok_or_else(|| format!("insertCols[{i}]: missing sheet"))?;
+            let at_col = r.get("atCol").and_then(Value::as_u64).ok_or_else(|| format!("insertCols[{i}]: missing atCol"))? as u32;
+            let count = r.get("count").and_then(Value::as_u64).unwrap_or(1) as u32;
+            pkg.insert_cols(sheet, at_col, count)
+                .map_err(|e| format!("insertCols[{i}] ({sheet} @{at_col}): {e}"))?;
+        }
+    }
+    if let Some(deletes) = doc.get("deleteRows").and_then(Value::as_array) {
+        for (i, r) in deletes.iter().enumerate() {
+            let sheet = r.get("sheet").and_then(Value::as_str).ok_or_else(|| format!("deleteRows[{i}]: missing sheet"))?;
+            let at_row = r.get("atRow").and_then(Value::as_u64).ok_or_else(|| format!("deleteRows[{i}]: missing atRow"))? as u32;
+            let count = r.get("count").and_then(Value::as_u64).unwrap_or(1) as u32;
+            pkg.delete_rows(sheet, at_row, count)
+                .map_err(|e| format!("deleteRows[{i}] ({sheet} @{at_row}): {e}"))?;
+        }
+    }
     if let Some(inserts) = doc.get("insertRows").and_then(Value::as_array) {
         for (i, r) in inserts.iter().enumerate() {
             let sheet = r.get("sheet").and_then(Value::as_str).ok_or_else(|| format!("insertRows[{i}]: missing sheet"))?;

@@ -863,16 +863,14 @@ fn decode_xml_entities(text: &str) -> String {
 /// `sheet_name` move (formulas on other sheets / defined names).
 ///
 /// String literals and quoted sheet names are left untouched.
-#[must_use]
-pub fn shift_formula_rows(
+fn map_formula_rows(
     formula: &str,
     sheet_name: &str,
-    start_row_1: u32,
-    count: u32,
     unqualified: bool,
+    transform: &dyn Fn(&str) -> String,
 ) -> String {
-    if count == 0 {
-        return formula.to_owned();
+    if formula.is_empty() {
+        return String::new();
     }
     let bytes = formula.as_bytes();
     let mut out = String::with_capacity(formula.len());
@@ -914,12 +912,8 @@ pub fn shift_formula_rows(
                 out.push_str(&formula[start..j + 2]);
                 i = j + 2;
                 if name == sheet_name {
-                    if let Some((end, row)) = parse_a1_reference_at(formula, i) {
-                        if row >= start_row_1 {
-                            out.push_str(&shift_a1_row_text(&formula[i..end], start_row_1, count));
-                        } else {
-                            out.push_str(&formula[i..end]);
-                        }
+                    if let Some((end, _row)) = parse_a1_reference_at(formula, i) {
+                        out.push_str(&transform(&formula[i..end]));
                         i = end;
                     }
                 }
@@ -942,20 +936,16 @@ pub fn shift_formula_rows(
                 out.push_str(&formula[i..j + 1]);
                 i = j + 1;
                 if name == sheet_name {
-                    if let Some((end, row)) = parse_a1_reference_at(formula, i) {
-                        if row >= start_row_1 {
-                            out.push_str(&shift_a1_row_text(&formula[i..end], start_row_1, count));
-                        } else {
-                            out.push_str(&formula[i..end]);
-                        }
+                    if let Some((end, _row)) = parse_a1_reference_at(formula, i) {
+                        out.push_str(&transform(&formula[i..end]));
                         i = end;
                     }
                 }
                 continue;
             }
-            if let Some((end, row)) = parse_a1_reference_at(formula, i) {
-                if unqualified && row >= start_row_1 {
-                    out.push_str(&shift_a1_row_text(&formula[i..end], start_row_1, count));
+            if let Some((end, _row)) = parse_a1_reference_at(formula, i) {
+                if unqualified {
+                    out.push_str(&transform(&formula[i..end]));
                 } else {
                     out.push_str(&formula[i..end]);
                 }
@@ -968,6 +958,67 @@ pub fn shift_formula_rows(
         i += ch.len_utf8();
     }
     out
+}
+
+
+
+/// Shift A1 row references in a formula text by `count` for rows >= start_row_1.
+///
+/// Quoted (`'My Sheet'!A1`) and unquoted (`Sheet1!A1`) sheet-qualified refs
+/// are shifted only when they point at `sheet_name`.  When `unqualified` is
+/// true unqualified references are treated as this sheet (a formula on the
+/// sheet being inserted into); when false only qualified references to
+/// `sheet_name` move (formulas on other sheets / defined names).
+///
+/// String literals and quoted sheet names are left untouched.
+#[must_use]
+pub fn shift_formula_rows(
+    formula: &str,
+    sheet_name: &str,
+    start_row_1: u32,
+    count: u32,
+    unqualified: bool,
+) -> String {
+    if count == 0 {
+        return formula.to_owned();
+    }
+    map_formula_rows(formula, sheet_name, unqualified, &|reference| {
+        shift_a1_row_text(reference, start_row_1, count)
+    })
+}
+
+/// Adjust A1 row references after deleting `count` rows starting at
+/// `start_row_1` (1-based).  References below the deleted block move up;
+/// references inside the block clamp to the first deleted row (Excel would
+/// show `#REF!`, we clamp instead — documented approximation).
+#[must_use]
+pub fn delete_formula_rows(
+    formula: &str,
+    sheet_name: &str,
+    start_row_1: u32,
+    count: u32,
+    unqualified: bool,
+) -> String {
+    if count == 0 {
+        return formula.to_owned();
+    }
+    let end_row = start_row_1.saturating_add(count).saturating_sub(1);
+    map_formula_rows(formula, sheet_name, unqualified, &|reference| {
+        let Some(digit) = reference.find(|c: char| c.is_ascii_digit()) else {
+            return reference.to_owned();
+        };
+        let Ok(row) = reference[digit..].parse::<u32>() else {
+            return reference.to_owned();
+        };
+        let new_row = if row > end_row {
+            row.saturating_sub(count)
+        } else if row >= start_row_1 {
+            start_row_1
+        } else {
+            row
+        };
+        format!("{}{new_row}", &reference[..digit])
+    })
 }
 
 fn shift_formula_elements_for_sheet(
@@ -1062,6 +1113,111 @@ pub fn shift_defined_names_rows(
         };
         out.push_str(&workbook_xml[start..tag_end]);
         out.push_str(&shift_formula_rows(
+            &workbook_xml[tag_end..close],
+            sheet_name,
+            start_row_1,
+            count,
+            false,
+        ));
+        out.push_str("</definedName>");
+        cursor = close + "</definedName>".len();
+    }
+    out.push_str(&workbook_xml[cursor..]);
+    out
+}
+
+fn delete_formula_elements_for_sheet(
+    xml: &str,
+    sheet_name: &str,
+    start_row_1: u32,
+    count: u32,
+    unqualified: bool,
+) -> String {
+    let mut out = String::with_capacity(xml.len());
+    let mut cursor = 0usize;
+    while let Some(relative) = xml[cursor..].find("<f") {
+        let start = cursor + relative;
+        let next = xml.as_bytes().get(start + 2).copied();
+        if !matches!(next, Some(b' ' | b'>' | b'/' | b'\t' | b'\n' | b'\r')) {
+            out.push_str(&xml[cursor..start + 2]);
+            cursor = start + 2;
+            continue;
+        }
+        let Some(tag_end) = xml[start..].find('>').map(|offset| start + offset + 1) else {
+            break;
+        };
+        let tag = &xml[start..tag_end];
+        let mut new_tag = tag.to_owned();
+        if let Some(reference) = attribute_value(tag, "ref") {
+            let shifted = delete_sqref_rows(reference, start_row_1, count);
+            new_tag = upsert_attribute(tag, "ref", &shifted);
+        }
+        out.push_str(&xml[cursor..start]);
+        if tag.ends_with("/>") {
+            out.push_str(&new_tag);
+            cursor = tag_end;
+            continue;
+        }
+        let Some(close) = xml[tag_end..].find("</f>").map(|offset| tag_end + offset) else {
+            out.push_str(&new_tag);
+            cursor = tag_end;
+            continue;
+        };
+        out.push_str(&new_tag);
+        out.push_str(&delete_formula_rows(
+            &xml[tag_end..close],
+            sheet_name,
+            start_row_1,
+            count,
+            unqualified,
+        ));
+        out.push_str("</f>");
+        cursor = close + 4;
+    }
+    out.push_str(&xml[cursor..]);
+    out
+}
+
+/// Shift qualified references to `sheet_name` inside every `<f>` element of a
+/// worksheet XML (used for formulas on *other* sheets).
+#[must_use]
+pub fn delete_qualified_formula_references(
+    xml: &str,
+    sheet_name: &str,
+    start_row_1: u32,
+    count: u32,
+) -> String {
+    delete_formula_elements_for_sheet(xml, sheet_name, start_row_1, count, false)
+}
+
+/// Shift qualified references to `sheet_name` inside workbook defined names.
+#[must_use]
+pub fn delete_defined_names_rows(
+    workbook_xml: &str,
+    sheet_name: &str,
+    start_row_1: u32,
+    count: u32,
+) -> String {
+    let mut out = String::with_capacity(workbook_xml.len());
+    let mut cursor = 0usize;
+    while let Some(relative) = workbook_xml[cursor..].find("<definedName") {
+        let start = cursor + relative;
+        let Some(tag_end) = workbook_xml[start..].find('>').map(|offset| start + offset + 1) else {
+            break;
+        };
+        out.push_str(&workbook_xml[cursor..start]);
+        if workbook_xml[start..tag_end].ends_with("/>") {
+            out.push_str(&workbook_xml[start..tag_end]);
+            cursor = tag_end;
+            continue;
+        }
+        let Some(close) = workbook_xml[tag_end..].find("</definedName>").map(|offset| tag_end + offset) else {
+            out.push_str(&workbook_xml[start..tag_end]);
+            cursor = tag_end;
+            continue;
+        };
+        out.push_str(&workbook_xml[start..tag_end]);
+        out.push_str(&delete_formula_rows(
             &workbook_xml[tag_end..close],
             sheet_name,
             start_row_1,
@@ -1604,6 +1760,679 @@ pub fn absolutize_a1_range(reference: &str) -> String {
         })
         .collect::<Vec<_>>()
         .join(",")
+}
+
+/// Adjust the row numbers of a space-separated sqref after deleting rows.
+#[must_use]
+pub fn delete_sqref_rows(sqref: &str, start_row_1: u32, count: u32) -> String {
+    let end_row = start_row_1.saturating_add(count).saturating_sub(1);
+    let mut out: Vec<String> = Vec::new();
+    for token in sqref.split_whitespace() {
+        let mut parts = token.split(':');
+        let first = parts.next().unwrap_or("");
+        let second = parts.next();
+        let parse_row = |reference: &str| -> Option<(usize, u32)> {
+            let digit = reference.find(|c: char| c.is_ascii_digit())?;
+            reference[digit..].parse::<u32>().ok().map(|row| (digit, row))
+        };
+        let Some((first_digit, first_row)) = parse_row(first) else {
+            out.push(token.to_owned());
+            continue;
+        };
+        let Some((second_digit, second_row)) = second.map(parse_row).unwrap_or(Some((0, first_row))) else {
+            out.push(token.to_owned());
+            continue;
+        };
+        let last = second_row;
+        let (new_first, new_last) = if last < start_row_1 {
+            (first_row, last)
+        } else if first_row > end_row {
+            (first_row - count, last - count)
+        } else {
+            let new_first = if first_row < start_row_1 { first_row } else { start_row_1 };
+            let new_last = if last > end_row { last - count } else { start_row_1 - 1 };
+            if new_last < new_first {
+                continue;
+            }
+            (new_first, new_last)
+        };
+        match second {
+            Some(second_ref) => out.push(format!(
+                "{}{}:{}{}",
+                &first[..first_digit],
+                new_first,
+                &second_ref[..second_digit],
+                new_last
+            )),
+            None => out.push(format!("{}{}", &first[..first_digit], new_first)),
+        }
+    }
+    out.join(" ")
+}
+
+fn delete_attribute_in_tags(
+    xml: &str,
+    tag: &str,
+    attribute: &str,
+    start_row_1: u32,
+    count: u32,
+) -> String {
+    let needle = format!("<{tag}");
+    let mut out = String::with_capacity(xml.len());
+    let mut cursor = 0usize;
+    while let Some(relative) = xml[cursor..].find(&needle) {
+        let start = cursor + relative;
+        let after = xml.as_bytes().get(start + needle.len()).copied();
+        if !matches!(after, Some(b' ' | b'>' | b'/' | b'\t' | b'\n' | b'\r')) {
+            out.push_str(&xml[cursor..start + needle.len()]);
+            cursor = start + needle.len();
+            continue;
+        }
+        let Some(tag_end) = xml[start..].find('>').map(|offset| start + offset + 1) else {
+            break;
+        };
+        let open = &xml[start..tag_end];
+        out.push_str(&xml[cursor..start]);
+        if let Some(value) = attribute_value(open, attribute) {
+            let shifted = delete_sqref_rows(value, start_row_1, count);
+            out.push_str(&upsert_attribute(open, attribute, &shifted));
+        } else {
+            out.push_str(open);
+        }
+        cursor = tag_end;
+    }
+    out.push_str(&xml[cursor..]);
+    out
+}
+
+fn delete_text_elements(xml: &str, tag: &str, start_row_1: u32, count: u32) -> String {
+    let open_needle = format!("<{tag}>");
+    let close_needle = format!("</{tag}>");
+    let mut out = String::with_capacity(xml.len());
+    let mut cursor = 0usize;
+    while let Some(relative) = xml[cursor..].find(&open_needle) {
+        let start = cursor + relative;
+        let inner_start = start + open_needle.len();
+        let Some(close) = xml[inner_start..].find(&close_needle).map(|offset| inner_start + offset) else {
+            break;
+        };
+        out.push_str(&xml[cursor..inner_start]);
+        out.push_str(&delete_formula_rows(
+            &xml[inner_start..close],
+            "",
+            start_row_1,
+            count,
+            true,
+        ));
+        out.push_str(&close_needle);
+        cursor = close + close_needle.len();
+    }
+    out.push_str(&xml[cursor..]);
+    out
+}
+
+fn delete_sheet_ranges(xml: &str, start_row_1: u32, count: u32) -> String {
+    let mut out = delete_attribute_in_tags(xml, "mergeCell", "ref", start_row_1, count);
+    out = delete_attribute_in_tags(&out, "conditionalFormatting", "sqref", start_row_1, count);
+    out = delete_attribute_in_tags(&out, "dataValidation", "sqref", start_row_1, count);
+    out = delete_attribute_in_tags(&out, "hyperlink", "ref", start_row_1, count);
+    out = delete_attribute_in_tags(&out, "autoFilter", "ref", start_row_1, count);
+    out = delete_text_elements(&out, "formula", start_row_1, count);
+    out = delete_text_elements(&out, "formula1", start_row_1, count);
+    out = delete_text_elements(&out, "formula2", start_row_1, count);
+    out
+}
+
+fn delete_row_block(block: &str, new_row: u32, start_row_1: u32, count: u32, sheet_name: &str) -> String {
+    let Some(tag_end) = block.find('>').map(|offset| offset + 1) else {
+        return block.to_owned();
+    };
+    let open = &block[..tag_end];
+    let rest = &block[tag_end..];
+    let new_open = upsert_attribute(open, "r", &new_row.to_string());
+    let mut shifted = String::with_capacity(rest.len());
+    let mut cursor = 0usize;
+    while let Some(relative) = rest[cursor..].find("<c ") {
+        let start = cursor + relative;
+        let Some(cell_end) = rest[start..].find('>').map(|offset| start + offset + 1) else {
+            break;
+        };
+        let cell_open = &rest[start..cell_end];
+        shifted.push_str(&rest[cursor..start]);
+        if let Some(reference) = attribute_value(cell_open, "r") {
+            if let Some(digit) = reference.find(|c: char| c.is_ascii_digit()) {
+                if let Ok(row) = reference[digit..].parse::<u32>() {
+                    let moved = format!("{}{}", &reference[..digit], row.saturating_sub(count));
+                    shifted.push_str(&upsert_attribute(cell_open, "r", &moved));
+                } else {
+                    shifted.push_str(cell_open);
+                }
+            } else {
+                shifted.push_str(cell_open);
+            }
+        } else {
+            shifted.push_str(cell_open);
+        }
+        cursor = cell_end;
+    }
+    shifted.push_str(&rest[cursor..]);
+    let shifted = delete_formula_elements_for_sheet(&shifted, sheet_name, start_row_1, count, true);
+    format!("{new_open}{shifted}")
+}
+
+/// Excel-compatible Delete Sheet Rows for one worksheet XML (approximation for
+/// references pointing *inside* the deleted block: they clamp to the first
+/// deleted row instead of becoming `#REF!`).
+///
+/// # Errors
+///
+/// Returns an error when the worksheet XML is missing `sheetData` or has
+/// malformed row markup.
+pub fn delete_rows_in_sheet_xml(
+    xml: &str,
+    at_row: u32,
+    count: u32,
+    sheet_name: &str,
+) -> Result<String> {
+    if count == 0 {
+        return Ok(xml.to_owned());
+    }
+    let start_row_1 = at_row.saturating_add(1);
+    let end_row = start_row_1.saturating_add(count).saturating_sub(1);
+    let Some(open) = xml.find("<sheetData") else {
+        return Err(Error::Xlsx("worksheet does not contain sheetData".to_owned()));
+    };
+    let open_end = xml[open..]
+        .find('>')
+        .map(|offset| open + offset + 1)
+        .ok_or_else(|| Error::Xlsx("malformed sheetData element".to_owned()))?;
+    if xml[open..open_end].ends_with("/>") {
+        return Ok(xml.to_owned());
+    }
+    let close = xml[open_end..]
+        .find("</sheetData>")
+        .map(|offset| open_end + offset)
+        .ok_or_else(|| Error::Xlsx("malformed sheetData element".to_owned()))?;
+    let inner = &xml[open_end..close];
+
+    let mut blocks: Vec<(usize, usize, u32)> = Vec::new();
+    let mut cursor = 0usize;
+    while let Some(relative) = inner[cursor..].find("<row") {
+        let start = cursor + relative;
+        let tag_end = inner[start..]
+            .find('>')
+            .map(|offset| start + offset + 1)
+            .ok_or_else(|| Error::Xlsx("malformed row element".to_owned()))?;
+        let self_closing = inner[start..tag_end].ends_with("/>");
+        let end = if self_closing {
+            tag_end
+        } else {
+            inner[tag_end..]
+                .find("</row>")
+                .map(|offset| tag_end + offset + 6)
+                .ok_or_else(|| Error::Xlsx("malformed row element".to_owned()))?
+        };
+        let row = attribute_value(&inner[start..tag_end], "r")
+            .and_then(|value| value.parse::<u32>().ok())
+            .ok_or_else(|| Error::Xlsx("worksheet row is missing r".to_owned()))?;
+        blocks.push((start, end, row));
+        cursor = end;
+    }
+
+    let mut out_inner = String::with_capacity(inner.len());
+    let mut cursor = 0usize;
+    for (start, end, row) in &blocks {
+        out_inner.push_str(&inner[cursor..*start]);
+        if *row < start_row_1 {
+            out_inner.push_str(&inner[*start..*end]);
+        } else if *row <= end_row {
+            // deleted
+        } else {
+            out_inner.push_str(&delete_row_block(
+                &inner[*start..*end],
+                row.saturating_sub(count),
+                start_row_1,
+                count,
+                sheet_name,
+            ));
+        }
+        cursor = *end;
+    }
+    out_inner.push_str(&inner[cursor..]);
+
+    let mut updated = format!("{}{}{}", &xml[..open_end], out_inner, &xml[close..]);
+    updated = delete_sheet_ranges(&updated, start_row_1, count);
+    Ok(update_worksheet_dimension(&updated))
+}
+
+fn column_from_letters(letters: &str) -> Option<u32> {
+    if letters.is_empty() || letters.len() > 3 {
+        return None;
+    }
+    let mut column = 0u32;
+    for byte in letters.bytes() {
+        column = column
+            .checked_mul(26)?
+            .checked_add(u32::from(byte.to_ascii_uppercase() - b'A' + 1))?;
+    }
+    Some(column)
+}
+
+/// Shift the column letters of a plain A1 reference (`A5`, `$AB$5`).
+#[must_use]
+pub fn shift_a1_col_text(reference: &str, start_col_1: u32, count: u32) -> String {
+    let bytes = reference.as_bytes();
+    let mut j = 0usize;
+    if j < bytes.len() && bytes[j] == b'$' {
+        j += 1;
+    }
+    let letters_start = j;
+    while j < bytes.len() && bytes[j].is_ascii_alphabetic() {
+        j += 1;
+    }
+    let Some(column) = column_from_letters(&reference[letters_start..j]) else {
+        return reference.to_owned();
+    };
+    if column < start_col_1 {
+        return reference.to_owned();
+    }
+    let new_name = column_name(usize::try_from(column + count).unwrap_or(0));
+    format!("{}{}{}", &reference[..letters_start], new_name, &reference[j..])
+}
+
+/// Shift the column letters of every A1 range in a sqref.
+#[must_use]
+pub fn shift_sqref_cols(sqref: &str, start_col_1: u32, count: u32) -> String {
+    sqref
+        .split_whitespace()
+        .map(|token| {
+            let mut parts = token.split(':');
+            let first = parts.next().unwrap_or("");
+            let first_shifted = shift_a1_col_text(first, start_col_1, count);
+            match parts.next() {
+                Some(second) => format!(
+                    "{first_shifted}:{}",
+                    shift_a1_col_text(second, start_col_1, count)
+                ),
+                None => first_shifted,
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// Shift A1 column references in a formula text by `count` for columns >= start_col_1.
+#[must_use]
+pub fn shift_formula_cols(
+    formula: &str,
+    sheet_name: &str,
+    start_col_1: u32,
+    count: u32,
+    unqualified: bool,
+) -> String {
+    if count == 0 {
+        return formula.to_owned();
+    }
+    map_formula_rows(formula, sheet_name, unqualified, &|reference| {
+        shift_a1_col_text(reference, start_col_1, count)
+    })
+}
+
+fn shift_formula_elements_cols(
+    xml: &str,
+    sheet_name: &str,
+    start_col_1: u32,
+    count: u32,
+    unqualified: bool,
+) -> String {
+    let mut out = String::with_capacity(xml.len());
+    let mut cursor = 0usize;
+    while let Some(relative) = xml[cursor..].find("<f") {
+        let start = cursor + relative;
+        let next = xml.as_bytes().get(start + 2).copied();
+        if !matches!(next, Some(b' ' | b'>' | b'/' | b'\t' | b'\n' | b'\r')) {
+            out.push_str(&xml[cursor..start + 2]);
+            cursor = start + 2;
+            continue;
+        }
+        let Some(tag_end) = xml[start..].find('>').map(|offset| start + offset + 1) else {
+            break;
+        };
+        let tag = &xml[start..tag_end];
+        let mut new_tag = tag.to_owned();
+        if let Some(reference) = attribute_value(tag, "ref") {
+            let shifted = shift_sqref_cols(reference, start_col_1, count);
+            new_tag = upsert_attribute(tag, "ref", &shifted);
+        }
+        out.push_str(&xml[cursor..start]);
+        if tag.ends_with("/>") {
+            out.push_str(&new_tag);
+            cursor = tag_end;
+            continue;
+        }
+        let Some(close) = xml[tag_end..].find("</f>").map(|offset| tag_end + offset) else {
+            out.push_str(&new_tag);
+            cursor = tag_end;
+            continue;
+        };
+        out.push_str(&new_tag);
+        out.push_str(&shift_formula_cols(
+            &xml[tag_end..close],
+            sheet_name,
+            start_col_1,
+            count,
+            unqualified,
+        ));
+        out.push_str("</f>");
+        cursor = close + 4;
+    }
+    out.push_str(&xml[cursor..]);
+    out
+}
+
+fn shift_attribute_in_tags_cols(xml: &str, tag: &str, attribute: &str, start_col_1: u32, count: u32) -> String {
+    let needle = format!("<{tag}");
+    let mut out = String::with_capacity(xml.len());
+    let mut cursor = 0usize;
+    while let Some(relative) = xml[cursor..].find(&needle) {
+        let start = cursor + relative;
+        let after = xml.as_bytes().get(start + needle.len()).copied();
+        if !matches!(after, Some(b' ' | b'>' | b'/' | b'\t' | b'\n' | b'\r')) {
+            out.push_str(&xml[cursor..start + needle.len()]);
+            cursor = start + needle.len();
+            continue;
+        }
+        let Some(tag_end) = xml[start..].find('>').map(|offset| start + offset + 1) else {
+            break;
+        };
+        let open = &xml[start..tag_end];
+        out.push_str(&xml[cursor..start]);
+        if let Some(value) = attribute_value(open, attribute) {
+            let shifted = shift_sqref_cols(value, start_col_1, count);
+            out.push_str(&upsert_attribute(open, attribute, &shifted));
+        } else {
+            out.push_str(open);
+        }
+        cursor = tag_end;
+    }
+    out.push_str(&xml[cursor..]);
+    out
+}
+
+fn shift_sheet_ranges_cols(xml: &str, start_col_1: u32, count: u32) -> String {
+    let mut out = shift_attribute_in_tags_cols(xml, "mergeCell", "ref", start_col_1, count);
+    out = shift_attribute_in_tags_cols(&out, "conditionalFormatting", "sqref", start_col_1, count);
+    out = shift_attribute_in_tags_cols(&out, "dataValidation", "sqref", start_col_1, count);
+    out = shift_attribute_in_tags_cols(&out, "hyperlink", "ref", start_col_1, count);
+    out = shift_attribute_in_tags_cols(&out, "autoFilter", "ref", start_col_1, count);
+    out
+}
+
+fn shift_row_block_cols(block: &str, start_col_1: u32, count: u32, sheet_name: &str) -> String {
+    let Some(tag_end) = block.find('>').map(|offset| offset + 1) else {
+        return block.to_owned();
+    };
+    let open = &block[..tag_end];
+    let rest = &block[tag_end..];
+    let row_number = attribute_value(open, "r").unwrap_or("0").to_owned();
+
+    // Collect cell elements in order.
+    let mut cells: Vec<String> = Vec::new();
+    let mut cursor = 0usize;
+    while let Some(relative) = rest[cursor..].find("<c ") {
+        let start = cursor + relative;
+        let Some(cell_open_end) = rest[start..].find('>').map(|offset| start + offset + 1) else {
+            break;
+        };
+        let cell_open = &rest[start..cell_open_end];
+        let self_closing = cell_open.ends_with("/>");
+        let end = if self_closing {
+            cell_open_end
+        } else if let Some(close) = rest[cell_open_end..].find("</c>").map(|offset| cell_open_end + offset + 4) {
+            close
+        } else {
+            cell_open_end
+        };
+        cells.push(rest[start..end].to_owned());
+        cursor = end;
+    }
+
+    // Anchor style: cell at the column just left of the insertion point.
+    let anchor_style = if start_col_1 > 1 {
+        cells.iter().find_map(|cell| {
+            let r = attribute_value(cell, "r")?;
+            let digit = r.find(|c: char| c.is_ascii_digit())?;
+            let column = column_from_letters(&r[..digit])?;
+            if column + 1 == start_col_1 {
+                attribute_value(cell, "s").map(str::to_owned)
+            } else {
+                None
+            }
+        })
+    } else {
+        None
+    };
+
+    let mut shifted_cells: Vec<String> = Vec::new();
+    for cell in &cells {
+        let cell_open_end = cell.find('>').map(|o| o + 1).unwrap_or(cell.len());
+        let cell_open = &cell[..cell_open_end];
+        if let Some(reference) = attribute_value(cell_open, "r") {
+            let shifted = shift_a1_col_text(reference, start_col_1, count);
+            let new_open = upsert_attribute(cell_open, "r", &shifted);
+            shifted_cells.push(format!("{new_open}{}", &cell[cell_open_end..]));
+        } else {
+            shifted_cells.push(cell.clone());
+        }
+    }
+    for offset in 0..count {
+        let new_column = start_col_1 + offset;
+        let name = column_name(usize::try_from(new_column).unwrap_or(0));
+        let reference = format!("{name}{row_number}");
+        match &anchor_style {
+            Some(style) => shifted_cells.push(format!("<c r=\"{reference}\" s=\"{style}\"/>")),
+            None => shifted_cells.push(format!("<c r=\"{reference}\"/>")),
+        }
+    }
+    // Sort cells by column (stable) and rebuild.
+    shifted_cells.sort_by_key(|cell| {
+        attribute_value(cell, "r")
+            .and_then(|reference| {
+                let digit = reference.find(|c: char| c.is_ascii_digit())?;
+                column_from_letters(&reference[..digit])
+            })
+            .unwrap_or(0)
+    });
+    let mut content = String::new();
+    for cell in shifted_cells {
+        content.push_str(&cell);
+    }
+    let content = shift_formula_elements_cols(&content, sheet_name, start_col_1, count, true);
+    format!("{open}{content}</row>")
+}
+
+/// Excel-compatible Insert Sheet Columns for one worksheet XML.
+///
+/// # Errors
+///
+/// Returns an error when the worksheet XML is missing `sheetData` or has
+/// malformed row markup.
+pub fn insert_cols_in_sheet_xml(
+    xml: &str,
+    at_col: u32,
+    count: u32,
+    sheet_name: &str,
+) -> Result<String> {
+    if count == 0 {
+        return Ok(xml.to_owned());
+    }
+    let start_col_1 = at_col.saturating_add(1);
+    let Some(open) = xml.find("<sheetData") else {
+        return Err(Error::Xlsx("worksheet does not contain sheetData".to_owned()));
+    };
+    let open_end = xml[open..]
+        .find('>')
+        .map(|offset| open + offset + 1)
+        .ok_or_else(|| Error::Xlsx("malformed sheetData element".to_owned()))?;
+    if xml[open..open_end].ends_with("/>") {
+        return Ok(xml.to_owned());
+    }
+    let close = xml[open_end..]
+        .find("</sheetData>")
+        .map(|offset| open_end + offset)
+        .ok_or_else(|| Error::Xlsx("malformed sheetData element".to_owned()))?;
+    let inner = &xml[open_end..close];
+
+    let mut out_inner = String::with_capacity(inner.len());
+    let mut cursor = 0usize;
+    while let Some(relative) = inner[cursor..].find("<row") {
+        let start = cursor + relative;
+        out_inner.push_str(&inner[cursor..start]);
+        let tag_end = inner[start..]
+            .find('>')
+            .map(|offset| start + offset + 1)
+            .ok_or_else(|| Error::Xlsx("malformed row element".to_owned()))?;
+        let self_closing = inner[start..tag_end].ends_with("/>");
+        let end = if self_closing {
+            tag_end
+        } else {
+            inner[tag_end..]
+                .find("</row>")
+                .map(|offset| tag_end + offset + 6)
+                .ok_or_else(|| Error::Xlsx("malformed row element".to_owned()))?
+        };
+        if self_closing {
+            out_inner.push_str(&inner[start..end]);
+        } else {
+            out_inner.push_str(&shift_row_block_cols(&inner[start..end], start_col_1, count, sheet_name));
+        }
+        cursor = end;
+    }
+    out_inner.push_str(&inner[cursor..]);
+
+    let mut updated = format!("{}{}{}", &xml[..open_end], out_inner, &xml[close..]);
+    updated = shift_cols_block(&updated, start_col_1, count);
+    updated = shift_sheet_ranges_cols(&updated, start_col_1, count);
+    Ok(update_worksheet_dimension(&updated))
+}
+
+fn shift_cols_block(xml: &str, start_col_1: u32, count: u32) -> String {
+    let Some(start) = xml.find("<cols") else {
+        return xml.to_owned();
+    };
+    let Some(tag_end) = xml[start..].find('>').map(|offset| start + offset + 1) else {
+        return xml.to_owned();
+    };
+    if xml[start..tag_end].ends_with("/>") {
+        return xml.to_owned();
+    }
+    let Some(close) = xml[tag_end..].find("</cols>").map(|offset| tag_end + offset) else {
+        return xml.to_owned();
+    };
+    let inner = &xml[tag_end..close];
+    let mut elements: Vec<String> = Vec::new();
+    let mut cursor = 0usize;
+    while let Some(relative) = inner[cursor..].find("<col ") {
+        let element_start = cursor + relative;
+        let Some(element_end) = inner[element_start..].find('>').map(|offset| element_start + offset + 1) else {
+            break;
+        };
+        elements.push(inner[element_start..element_end].to_owned());
+        cursor = element_end;
+    }
+    let parse_bound = |element: &str, name: &str| -> Option<u32> {
+        attribute_value(element, name)?.parse::<u32>().ok()
+    };
+    let anchor = if start_col_1 > 1 {
+        elements.iter().find(|element| {
+            match (parse_bound(element, "min"), parse_bound(element, "max")) {
+                (Some(min), Some(max)) => min <= start_col_1 - 1 && start_col_1 - 1 <= max,
+                _ => false,
+            }
+        }).cloned()
+    } else { None };
+
+    let mut shifted: Vec<String> = Vec::new();
+    for element in &elements {
+        let (Some(min), Some(max)) = (parse_bound(element, "min"), parse_bound(element, "max")) else {
+            shifted.push(element.clone());
+            continue;
+        };
+        let (new_min, new_max) = if min >= start_col_1 {
+            (min + count, max + count)
+        } else if max >= start_col_1 {
+            (min, max + count)
+        } else {
+            (min, max)
+        };
+        let mut new_element = upsert_attribute(element, "min", &new_min.to_string());
+        new_element = upsert_attribute(&new_element, "max", &new_max.to_string());
+        shifted.push(new_element);
+    }
+    if let Some(anchor) = anchor {
+        for offset in 0..count {
+            let new_col = start_col_1 + offset;
+            let mut new_element = upsert_attribute(&anchor, "min", &new_col.to_string());
+            new_element = upsert_attribute(&new_element, "max", &new_col.to_string());
+            shifted.push(new_element);
+        }
+    }
+    shifted.sort_by_key(|element| parse_bound(element, "min").unwrap_or(0));
+    format!("{}{}{}{}", &xml[..tag_end], shifted.join(""), &xml[close..], "")
+}
+
+/// Shift qualified references to `sheet_name` inside every `<f>` element for
+/// column insertion.
+#[must_use]
+pub fn shift_qualified_formula_references_cols(
+    xml: &str,
+    sheet_name: &str,
+    start_col_1: u32,
+    count: u32,
+) -> String {
+    shift_formula_elements_cols(xml, sheet_name, start_col_1, count, false)
+}
+
+/// Shift qualified references to `sheet_name` inside workbook defined names for
+/// column insertion.
+#[must_use]
+pub fn shift_defined_names_cols(
+    workbook_xml: &str,
+    sheet_name: &str,
+    start_col_1: u32,
+    count: u32,
+) -> String {
+    let mut out = String::with_capacity(workbook_xml.len());
+    let mut cursor = 0usize;
+    while let Some(relative) = workbook_xml[cursor..].find("<definedName") {
+        let start = cursor + relative;
+        let Some(tag_end) = workbook_xml[start..].find('>').map(|offset| start + offset + 1) else {
+            break;
+        };
+        out.push_str(&workbook_xml[cursor..start]);
+        if workbook_xml[start..tag_end].ends_with("/>") {
+            out.push_str(&workbook_xml[start..tag_end]);
+            cursor = tag_end;
+            continue;
+        }
+        let Some(close) = workbook_xml[tag_end..].find("</definedName>").map(|offset| tag_end + offset) else {
+            out.push_str(&workbook_xml[start..tag_end]);
+            cursor = tag_end;
+            continue;
+        };
+        out.push_str(&workbook_xml[start..tag_end]);
+        out.push_str(&shift_formula_cols(
+            &workbook_xml[tag_end..close],
+            sheet_name,
+            start_col_1,
+            count,
+            false,
+        ));
+        out.push_str("</definedName>");
+        cursor = close + "</definedName>".len();
+    }
+    out.push_str(&workbook_xml[cursor..]);
+    out
 }
 
 #[cfg(test)]
