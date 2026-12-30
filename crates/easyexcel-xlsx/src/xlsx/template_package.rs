@@ -19,7 +19,8 @@ use super::template_fill::{
 use super::template_styles::{merge_compiled_styles, merge_compiled_styles_onto};
 use super::template_xml::{
     TemplateCellValue, TemplateMergeRange, append_sparse_rows, apply_column_widths,
-    apply_full_calc_on_load, apply_merge_ranges, apply_row_heights, apply_sheet_protection,
+    apply_freeze_panes, apply_full_calc_on_load, apply_header_footer, apply_merge_ranges,
+    apply_page_margins, apply_page_setup_attrs, apply_row_heights, apply_sheet_protection, absolutize_a1_range,
     attribute_value, cell_style_index, escape_xml, insert_rows_in_sheet_xml,
     remove_merge_ranges, set_cell_style_index, set_cell_value, shift_defined_names_rows,
     shift_qualified_formula_references, worksheet_max_row,
@@ -383,6 +384,163 @@ impl OoxmlTemplatePackage {
         Ok(())
     }
 
+    /// 设置 `<pageMargins>` 属性（left/right/top/bottom/header/footer）。
+    ///
+    /// # Errors
+    ///
+    /// 工作表不存在或 XML 异常时返回错误。
+    pub fn set_page_margins(&mut self, sheet_name: &str, attrs: &[(&str, &str)]) -> Result<()> {
+        let path = self.worksheet_path_by_name(sheet_name)?;
+        let xml = self.entry_xml(&path)?;
+        let updated = apply_page_margins(&xml, attrs)?;
+        self.entry_mut(&path)?.bytes = updated.into_bytes();
+        Ok(())
+    }
+
+    /// 设置 `<pageSetup>` 属性（orientation / paperSize / scale / fitToWidth …）。
+    ///
+    /// # Errors
+    ///
+    /// 工作表不存在或 XML 异常时返回错误。
+    pub fn set_page_setup_attributes(
+        &mut self,
+        sheet_name: &str,
+        attrs: &[(&str, &str)],
+    ) -> Result<()> {
+        let path = self.worksheet_path_by_name(sheet_name)?;
+        let xml = self.entry_xml(&path)?;
+        let updated = apply_page_setup_attrs(&xml, attrs)?;
+        self.entry_mut(&path)?.bytes = updated.into_bytes();
+        Ok(())
+    }
+
+    /// 设置页眉页脚（`oddHeader` / `oddFooter` / `evenHeader` …）。
+    ///
+    /// # Errors
+    ///
+    /// 工作表不存在或 XML 异常时返回错误。
+    pub fn set_header_footer(&mut self, sheet_name: &str, fields: &[(&str, &str)]) -> Result<()> {
+        let path = self.worksheet_path_by_name(sheet_name)?;
+        let xml = self.entry_xml(&path)?;
+        let updated = apply_header_footer(&xml, fields)?;
+        self.entry_mut(&path)?.bytes = updated.into_bytes();
+        Ok(())
+    }
+
+    /// 设置打印区域（workbook definedName `_xlnm.Print_Area`，按 sheet 作用域）。
+    ///
+    /// # Errors
+    ///
+    /// 工作表不存在或 workbook XML 异常时返回错误。
+    pub fn set_print_area(&mut self, sheet_name: &str, reference: &str) -> Result<()> {
+        let index = self
+            .sheet_names()?
+            .iter()
+            .position(|name| name == sheet_name)
+            .ok_or_else(|| Error::SheetNotFound(sheet_name.to_owned()))?;
+        let quoted = format!("'{}'", sheet_name.replace('\'', "''"));
+        let content = format!("{}!{}", quoted, absolutize_a1_range(reference));
+        self.set_defined_name("_xlnm.Print_Area", index, &content)
+    }
+
+    /// 设置打印标题行/列（`_xlnm.Print_Titles`），例如 rows="1:3" cols="A:B"。
+    ///
+    /// # Errors
+    ///
+    /// 工作表不存在或 workbook XML 异常时返回错误。
+    pub fn set_print_titles(
+        &mut self,
+        sheet_name: &str,
+        rows: Option<&str>,
+        cols: Option<&str>,
+    ) -> Result<()> {
+        let index = self
+            .sheet_names()?
+            .iter()
+            .position(|name| name == sheet_name)
+            .ok_or_else(|| Error::SheetNotFound(sheet_name.to_owned()))?;
+        let quoted = format!("'{}'", sheet_name.replace('\'', "''"));
+        let mut parts: Vec<String> = Vec::new();
+        if let Some(rows) = rows {
+            let abs = rows
+                .split(':')
+                .map(|part| format!("${}", part.trim()))
+                .collect::<Vec<_>>()
+                .join(":");
+            parts.push(format!("{quoted}!{abs}"));
+        }
+        if let Some(cols) = cols {
+            let abs = cols
+                .split(':')
+                .map(|part| format!("${}", part.trim()))
+                .collect::<Vec<_>>()
+                .join(":");
+            parts.push(format!("{quoted}!{abs}"));
+        }
+        self.set_defined_name("_xlnm.Print_Titles", index, &parts.join(","))
+    }
+
+    fn set_defined_name(&mut self, name: &str, local_sheet_id: usize, content: &str) -> Result<()> {
+        let workbook_index = entry_index(&self.entries, WORKBOOK_PATH)?;
+        let xml = entry_string(&self.entries[workbook_index])?;
+        let escaped = escape_xml(content);
+        let name_marker = format!("name=\"{name}\"");
+        let sheet_marker = format!("localSheetId=\"{local_sheet_id}\"");
+        if let Some(start) = xml.find("<definedName") {
+            // Look for an existing element with matching name + localSheetId.
+            let mut search = start;
+            loop {
+                let Some(relative) = xml[search..].find("<definedName") else { break; };
+                let element_start = search + relative;
+                let Some(element_end) = xml[element_start..].find('>').map(|o| element_start + o + 1) else { break; };
+                let open = &xml[element_start..element_end];
+                if open.contains(&name_marker) && open.contains(&sheet_marker) {
+                    let close = xml[element_end..]
+                        .find("</definedName>")
+                        .map(|o| element_end + o)
+                        .ok_or_else(|| Error::Xlsx("malformed definedName element".to_owned()))?;
+                    let updated = format!("{}{}{}", &xml[..element_end], escaped, &xml[close..]);
+                    self.entries[workbook_index].bytes = updated.into_bytes();
+                    return Ok(());
+                }
+                search = element_end;
+            }
+        }
+        let tag = format!(
+            "<definedName name=\"{name}\" localSheetId=\"{local_sheet_id}\">{escaped}</definedName>"
+        );
+        let updated = if xml.contains("</definedNames>") {
+            insert_before_close_tag(&xml, "</definedNames>", &tag)?
+        } else if let Some(position) = xml.find("<definedNames") {
+            let end = xml[position..].find('>').map(|o| position + o + 1).ok_or_else(|| Error::Xlsx("malformed definedNames element".to_owned()))?;
+            if xml[position..end].ends_with("/>") {
+                let head = format!("{}>", xml[position..end].trim_end_matches("/>"));
+                let expanded = format!("{}{}</definedNames>{}", &xml[..position], head, &xml[end..]);
+                insert_before_close_tag(&expanded, "</definedNames>", &tag)?
+            } else {
+                format!("{}{}{}", &xml[..end], tag, &xml[end..])
+            }
+        } else {
+            let anchor = xml.find("<calcPr").or_else(|| xml.find("</workbook>")).ok_or_else(|| Error::Xlsx("workbook end tag is missing".to_owned()))?;
+            format!("{}{}<definedNames>{}</definedNames>{}", &xml[..anchor], "", tag, &xml[anchor..])
+        };
+        self.entries[workbook_index].bytes = updated.into_bytes();
+        Ok(())
+    }
+
+    /// 设置冻结窗格（冻结上面 `rows` 行、左边 `cols` 列）；都为 0 表示取消冻结。
+    ///
+    /// # Errors
+    ///
+    /// 工作表不存在或 sheetView XML 异常时返回错误。
+    pub fn set_freeze_panes(&mut self, sheet_name: &str, rows: u32, cols: u32) -> Result<()> {
+        let path = self.worksheet_path_by_name(sheet_name)?;
+        let xml = self.entry_xml(&path)?;
+        let updated = apply_freeze_panes(&xml, rows, cols)?;
+        self.entry_mut(&path)?.bytes = updated.into_bytes();
+        Ok(())
+    }
+
     /// Excel 语义的「插入工作表行」（xlsx）：`at_row`（0 基）及以下的行下移
     /// `count` 行；公式/合并区/条件格式/数据验证/超链接/自动筛选/定义名称里的行
     /// 引用跟着调整；新行为空并复制上一行的单元格样式和行属性。
@@ -685,6 +843,7 @@ impl OoxmlTemplatePackage {
         };
 
         sheet_xml = upsert_hyperlink_element(&sheet_xml, &hyperlink_element)?;
+        sheet_xml = ensure_worksheet_r_namespace(&sheet_xml);
         self.entry_mut(&sheet_path)?.bytes = sheet_xml.into_bytes();
         if let Ok(entry) = self.entry_mut(&relationships_path) {
             entry.bytes = relationships_xml.into_bytes();
@@ -904,8 +1063,9 @@ impl OoxmlTemplatePackage {
                 });
             }
             let sheet_xml = self.entry_xml(&target_sheet_path)?;
+            let with_drawing = insert_drawing_reference(&sheet_xml, &drawing_id)?;
             self.entry_mut(&target_sheet_path)?.bytes =
-                insert_drawing_reference(&sheet_xml, &drawing_id)?.into_bytes();
+                ensure_worksheet_r_namespace(&with_drawing).into_bytes();
             ensure_content_type_override(
                 &mut self.entries,
                 &format!("/{drawing_path}"),
@@ -1048,12 +1208,13 @@ impl OoxmlTemplatePackage {
             });
         }
         let sheet_xml = self.entry_xml(&target_sheet_path)?;
-        self.entry_mut(&target_sheet_path)?.bytes = insert_before_close_tag(
+        let with_legacy = insert_before_close_tag(
             &sheet_xml,
             "</worksheet>",
             &format!("<legacyDrawing r:id=\"{vml_id}\"/>"),
-        )?
-        .into_bytes();
+        )?;
+        self.entry_mut(&target_sheet_path)?.bytes =
+            ensure_worksheet_r_namespace(&with_legacy).into_bytes();
         ensure_content_type_override(
             &mut self.entries,
             &format!("/{comments_path}"),
@@ -1219,7 +1380,9 @@ impl OoxmlTemplatePackage {
             let sheet_entry = self.entry_mut(&target_sheet_path)?;
             let sheet_xml = String::from_utf8(std::mem::take(&mut sheet_entry.bytes))
                 .map_err(|error| Error::Xlsx(error.to_string()))?;
-            sheet_entry.bytes = insert_drawing_reference(&sheet_xml, &drawing_id)?.into_bytes();
+            sheet_entry.bytes =
+                ensure_worksheet_r_namespace(&insert_drawing_reference(&sheet_xml, &drawing_id)?)
+                    .into_bytes();
             ensure_content_type_override(
                 &mut self.entries,
                 &format!("/{drawing_path}"),
@@ -1535,6 +1698,24 @@ fn insert_external_reference(workbook_xml: &str, reference: &str) -> Result<Stri
     Err(Error::Xlsx(
         "workbook XML has no insertion point for externalReferences".to_owned(),
     ))
+}
+
+fn ensure_worksheet_r_namespace(xml: &str) -> String {
+    let Some(start) = xml.find("<worksheet") else {
+        return xml.to_owned();
+    };
+    let Some(end_offset) = xml[start..].find('>') else {
+        return xml.to_owned();
+    };
+    let end = start + end_offset;
+    if xml[start..end].contains("xmlns:r=") {
+        return xml.to_owned();
+    }
+    format!(
+        "{} xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\"{}",
+        &xml[..end],
+        &xml[end..]
+    )
 }
 
 fn insert_before_close_tag(xml: &str, close_tag: &str, fragment: &str) -> Result<String> {

@@ -19,6 +19,7 @@ use easyexcel_model::model::{
 };
 use easyexcel_xlsx::xlsx::template_xml::TemplateCellValue;
 use easyexcel_xlsx::OoxmlTemplatePackage;
+use easyexcel_xlsx::{TemplateComment, TemplateHyperlink, TemplateHyperlinkType, TemplateImage};
 use serde_json::{json, Map, Value};
 
 fn main() -> ExitCode {
@@ -464,6 +465,114 @@ fn patch_xlsx(src: &Path, dst: &Path, spec: &Path) -> Result<(), String> {
                 .ok_or_else(|| format!("styleCopies[{i}]: missing to"))?;
             pkg.copy_cell_styles(sheet, from, &to)
                 .map_err(|e| format!("styleCopies[{i}] ({sheet} {from}): {e}"))?;
+        }
+    }
+    if let Some(setups) = doc.get("pageSetup").and_then(Value::as_array) {
+        for (i, ps) in setups.iter().enumerate() {
+            let sheet = ps.get("sheet").and_then(Value::as_str).ok_or_else(|| format!("pageSetup[{i}]: missing sheet"))?;
+            let mut attrs: Vec<(String, String)> = Vec::new();
+            for key in ["orientation"] {
+                if let Some(v) = ps.get(key).and_then(Value::as_str) {
+                    attrs.push((key.to_owned(), v.to_owned()));
+                }
+            }
+            for key in ["paperSize", "scale", "fitToWidth", "fitToHeight", "firstPageNumber", "useFirstPageNumber", "horizontalDpi", "verticalDpi"] {
+                if let Some(v) = ps.get(key).and_then(Value::as_u64) {
+                    attrs.push((key.to_owned(), v.to_string()));
+                }
+            }
+            if !attrs.is_empty() {
+                let pairs: Vec<(&str, &str)> = attrs.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+                pkg.set_page_setup_attributes(sheet, &pairs)
+                    .map_err(|e| format!("pageSetup[{i}] ({sheet}): {e}"))?;
+            }
+            if let Some(margins) = ps.get("margins").and_then(Value::as_object) {
+                let mut m: Vec<(String, String)> = Vec::new();
+                for (k, v) in margins {
+                    if let Some(num) = v.as_f64() {
+                        m.push((k.clone(), num.to_string()));
+                    }
+                }
+                let pairs: Vec<(&str, &str)> = m.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+                pkg.set_page_margins(sheet, &pairs)
+                    .map_err(|e| format!("pageSetup[{i}] margins ({sheet}): {e}"))?;
+            }
+            let mut hf: Vec<(String, String)> = Vec::new();
+            for key in ["oddHeader", "oddFooter", "evenHeader", "evenFooter", "firstHeader", "firstFooter"] {
+                if let Some(v) = ps.get(key).and_then(Value::as_str) {
+                    hf.push((key.to_owned(), v.to_owned()));
+                }
+            }
+            if !hf.is_empty() {
+                let pairs: Vec<(&str, &str)> = hf.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+                pkg.set_header_footer(sheet, &pairs)
+                    .map_err(|e| format!("pageSetup[{i}] headerFooter ({sheet}): {e}"))?;
+            }
+            if let Some(area) = ps.get("printArea").and_then(Value::as_str) {
+                pkg.set_print_area(sheet, area)
+                    .map_err(|e| format!("pageSetup[{i}] printArea ({sheet}): {e}"))?;
+            }
+            let rows = ps.get("printTitlesRows").and_then(Value::as_str);
+            let cols = ps.get("printTitlesCols").and_then(Value::as_str);
+            if rows.is_some() || cols.is_some() {
+                pkg.set_print_titles(sheet, rows, cols)
+                    .map_err(|e| format!("pageSetup[{i}] printTitles ({sheet}): {e}"))?;
+            }
+        }
+    }
+    if let Some(panes) = doc.get("freezePanes").and_then(Value::as_array) {
+        for (i, p) in panes.iter().enumerate() {
+            let sheet = p.get("sheet").and_then(Value::as_str).ok_or_else(|| format!("freezePanes[{i}]: missing sheet"))?;
+            let rows = p.get("rows").and_then(Value::as_u64).unwrap_or(0) as u32;
+            let cols = p.get("cols").and_then(Value::as_u64).unwrap_or(0) as u32;
+            pkg.set_freeze_panes(sheet, rows, cols)
+                .map_err(|e| format!("freezePanes[{i}] ({sheet}): {e}"))?;
+        }
+    }
+    if let Some(comments) = doc.get("comments").and_then(Value::as_array) {
+        for (i, c) in comments.iter().enumerate() {
+            let sheet = c.get("sheet").and_then(Value::as_str).ok_or_else(|| format!("comments[{i}]: missing sheet"))?;
+            let row = c.get("row").and_then(Value::as_u64).ok_or_else(|| format!("comments[{i}]: missing row"))? as u32;
+            let col = c.get("col").and_then(Value::as_u64).ok_or_else(|| format!("comments[{i}]: missing col"))? as u16;
+            let text = c.get("text").and_then(Value::as_str).ok_or_else(|| format!("comments[{i}]: missing text"))?.to_owned();
+            let comment = TemplateComment {
+                text,
+                author: c.get("author").and_then(Value::as_str).map(str::to_owned),
+                movement: None,
+                visible: c.get("visible").and_then(Value::as_bool),
+            };
+            pkg.set_template_comment(sheet, row, col, &comment)
+                .map_err(|e| format!("comments[{i}] ({sheet} {row},{col}): {e}"))?;
+        }
+    }
+    if let Some(links) = doc.get("hyperlinks").and_then(Value::as_array) {
+        for (i, h) in links.iter().enumerate() {
+            let sheet = h.get("sheet").and_then(Value::as_str).ok_or_else(|| format!("hyperlinks[{i}]: missing sheet"))?;
+            let row = h.get("row").and_then(Value::as_u64).ok_or_else(|| format!("hyperlinks[{i}]: missing row"))? as u32;
+            let col = h.get("col").and_then(Value::as_u64).ok_or_else(|| format!("hyperlinks[{i}]: missing col"))? as u16;
+            let address = h.get("address").and_then(Value::as_str).ok_or_else(|| format!("hyperlinks[{i}]: missing address"))?;
+            let kind = match h.get("type").and_then(Value::as_str).unwrap_or("url") {
+                "url" => TemplateHyperlinkType::Url,
+                "document" => TemplateHyperlinkType::Document,
+                "email" => TemplateHyperlinkType::Email,
+                "file" => TemplateHyperlinkType::File,
+                other => return Err(format!("hyperlinks[{i}]: unknown type {other:?}")),
+            };
+            let hyperlink = TemplateHyperlink::new(address, kind);
+            pkg.set_template_hyperlink(sheet, row, col, &hyperlink)
+                .map_err(|e| format!("hyperlinks[{i}] ({sheet} {row},{col}): {e}"))?;
+        }
+    }
+    if let Some(images) = doc.get("images").and_then(Value::as_array) {
+        for (i, im) in images.iter().enumerate() {
+            let sheet = im.get("sheet").and_then(Value::as_str).ok_or_else(|| format!("images[{i}]: missing sheet"))?;
+            let row = im.get("row").and_then(Value::as_u64).ok_or_else(|| format!("images[{i}]: missing row"))? as u32;
+            let col = im.get("col").and_then(Value::as_u64).ok_or_else(|| format!("images[{i}]: missing col"))? as u16;
+            let file = im.get("file").and_then(Value::as_str).ok_or_else(|| format!("images[{i}]: missing file"))?;
+            let bytes = std::fs::read(file).map_err(|e| format!("images[{i}]: read {file}: {e}"))?;
+            let image = TemplateImage::new(bytes);
+            pkg.set_template_image(sheet, row, col, &image)
+                .map_err(|e| format!("images[{i}] ({sheet} {row},{col}): {e}"))?;
         }
     }
     if let Some(rows) = doc.get("rowHeights").and_then(Value::as_array) {

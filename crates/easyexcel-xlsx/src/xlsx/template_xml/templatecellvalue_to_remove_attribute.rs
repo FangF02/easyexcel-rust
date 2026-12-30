@@ -1351,6 +1351,261 @@ pub fn insert_rows_in_sheet_xml(
     Ok(update_worksheet_dimension(&updated))
 }
 
+/// Set frozen panes (top `rows` rows, left `cols` columns) on a worksheet.
+///
+/// Rewrites the first `<sheetView>`'s `<pane>` element.  `rows == 0 && cols == 0`
+/// removes the pane (unfreeze).
+///
+/// # Errors
+///
+/// Returns an error when the worksheet has no `<sheetView>` or malformed markup.
+pub fn apply_freeze_panes(xml: &str, rows: u32, cols: u32) -> Result<String> {
+    let mut text = xml.to_owned();
+    for _ in 0..3 {
+        let mut search = 0usize;
+        let sv_start = loop {
+            let Some(relative) = text[search..].find("<sheetView") else {
+                return Err(Error::Xlsx("worksheet has no sheetView".to_owned()));
+            };
+            let candidate = search + relative;
+            let next = text.as_bytes().get(candidate + "<sheetView".len()).copied();
+            if matches!(next, Some(b' ' | b'>' | b'/' | b'\t' | b'\n' | b'\r')) {
+                break candidate;
+            }
+            search = candidate + "<sheetView".len();
+        };
+        let open_end = text[sv_start..]
+            .find('>')
+            .map(|offset| sv_start + offset + 1)
+            .ok_or_else(|| Error::Xlsx("malformed sheetView element".to_owned()))?;
+        let open = text[sv_start..open_end].to_owned();
+        if open.ends_with("/>") {
+            let trimmed = text[sv_start..open_end - 2].to_owned();
+            text = format!(
+                "{}{}></sheetView>{}",
+                &text[..sv_start],
+                trimmed,
+                &text[open_end..]
+            );
+            continue;
+        }
+        let close = text[open_end..]
+            .find("</sheetView>")
+            .map(|offset| open_end + offset)
+            .ok_or_else(|| Error::Xlsx("malformed sheetView element".to_owned()))?;
+        let inner = &text[open_end..close];
+        // Remove the old pane element (self-closing).
+        let mut without_pane = inner.to_owned();
+        if let Some(pane_start) = without_pane.find("<pane") {
+            if let Some(pane_end) = without_pane[pane_start..].find(">").map(|o| pane_start + o + 1) {
+                without_pane = format!("{}{}", &without_pane[..pane_start], &without_pane[pane_end..]);
+            }
+        }
+        if rows == 0 && cols == 0 {
+            return Ok(format!(
+                "{}{}{}",
+                &text[..open_end],
+                without_pane,
+                &text[close..]
+            ));
+        }
+        let top_left = format!("{}{}", column_name(usize::try_from(cols).unwrap_or(0) + 1), rows + 1);
+        let active = match (rows > 0, cols > 0) {
+            (true, true) => "bottomRight",
+            (true, false) => "bottomLeft",
+            (false, true) => "topRight",
+            _ => "",
+        };
+        let mut pane = String::from("<pane");
+        if cols > 0 {
+            let _ = write!(pane, " xSplit=\"{cols}\"");
+        }
+        if rows > 0 {
+            let _ = write!(pane, " ySplit=\"{rows}\"");
+        }
+        let _ = write!(
+            pane,
+            " topLeftCell=\"{top_left}\" activePane=\"{active}\" state=\"frozen\"/>"
+        );
+        return Ok(format!(
+            "{}{}{}{}",
+            &text[..open_end],
+            pane,
+            without_pane,
+            &text[close..]
+        ));
+    }
+    Ok(text)
+}
+
+/// Insert or replace attributes on the worksheet's `<pageMargins>` element.
+///
+/// # Errors
+///
+/// Returns an error when the element markup is malformed.
+pub fn apply_page_margins(xml: &str, attrs: &[(&str, &str)]) -> Result<String> {
+    if let Some(start) = xml.find("<pageMargins") {
+        let end = xml[start..]
+            .find('>')
+            .map(|offset| start + offset + 1)
+            .ok_or_else(|| Error::Xlsx("malformed pageMargins element".to_owned()))?;
+        let mut tag = xml[start..end].to_owned();
+        for (name, value) in attrs {
+            tag = upsert_attribute(&tag, name, value);
+        }
+        return Ok(format!("{}{}{}", &xml[..start], tag, &xml[end..]));
+    }
+    let mut tag = String::from("<pageMargins");
+    for (name, value) in attrs {
+        let _ = write!(tag, " {name}=\"{value}\"");
+    }
+    tag.push_str("/>");
+    let anchor = xml
+        .find("<pageSetup")
+        .or_else(|| xml.find("<headerFooter"))
+        .or_else(|| xml.find("</worksheet>"))
+        .ok_or_else(|| Error::Xlsx("worksheet end tag is missing".to_owned()))?;
+    Ok(format!("{}{}{}", &xml[..anchor], tag, &xml[anchor..]))
+}
+
+/// Insert or replace attributes on the worksheet's `<pageSetup>` element.
+///
+/// # Errors
+///
+/// Returns an error when the element markup is malformed.
+pub fn apply_page_setup_attrs(xml: &str, attrs: &[(&str, &str)]) -> Result<String> {
+    if let Some(start) = xml.find("<pageSetup") {
+        let end = xml[start..]
+            .find('>')
+            .map(|offset| start + offset + 1)
+            .ok_or_else(|| Error::Xlsx("malformed pageSetup element".to_owned()))?;
+        let mut tag = xml[start..end].to_owned();
+        for (name, value) in attrs {
+            tag = upsert_attribute(&tag, name, value);
+        }
+        return Ok(format!("{}{}{}", &xml[..start], tag, &xml[end..]));
+    }
+    let mut tag = String::from("<pageSetup");
+    for (name, value) in attrs {
+        let _ = write!(tag, " {name}=\"{value}\"");
+    }
+    tag.push_str("/>");
+    let anchor = xml
+        .find("<headerFooter")
+        .or_else(|| xml.find("<drawing"))
+        .or_else(|| xml.find("</worksheet>"))
+        .ok_or_else(|| Error::Xlsx("worksheet end tag is missing".to_owned()))?;
+    Ok(format!("{}{}{}", &xml[..anchor], tag, &xml[anchor..]))
+}
+
+fn set_xml_element_text(xml: &str, tag: &str, escaped_text: &str) -> Option<String> {
+    let open = format!("<{tag}");
+    let close = format!("</{tag}>");
+    let mut search = 0usize;
+    loop {
+        let relative = xml[search..].find(&open)?;
+        let start = search + relative;
+        let next = xml.as_bytes().get(start + open.len()).copied();
+        if !matches!(next, Some(b' ' | b'>' | b'/' | b'\t' | b'\n' | b'\r')) {
+            search = start + open.len();
+            continue;
+        }
+        let tag_end = xml[start..].find('>').map(|offset| start + offset + 1)?;
+        if xml[start..tag_end].ends_with("/>") {
+            let head = xml[start..tag_end].trim_end_matches("/>").to_owned();
+            return Some(format!(
+                "{}{}>{escaped_text}{close}{}",
+                &xml[..start],
+                head,
+                &xml[tag_end..]
+            ));
+        }
+        let close_at = xml[tag_end..].find(&close).map(|offset| tag_end + offset)?;
+        return Some(format!(
+            "{}{}{}{}",
+            &xml[..tag_end],
+            escaped_text,
+            &xml[close_at..],
+            ""
+        ));
+    }
+}
+
+/// Set header/footer fields such as `oddHeader`, `oddFooter`, `evenHeader` …
+/// (values are raw Excel header codes like `&C标题`, XML-escaped here).
+///
+/// # Errors
+///
+/// Returns an error when the `<headerFooter>` markup is malformed.
+pub fn apply_header_footer(xml: &str, fields: &[(&str, &str)]) -> Result<String> {
+    let mut out = xml.to_owned();
+    if let Some(start) = out.find("<headerFooter") {
+        let end = out[start..]
+            .find('>')
+            .map(|offset| start + offset + 1)
+            .ok_or_else(|| Error::Xlsx("malformed headerFooter element".to_owned()))?;
+        if out[start..end].ends_with("/>") {
+            let expanded = format!(
+                "{}{}></headerFooter>{}",
+                &out[..start],
+                out[start..end].trim_end_matches("/>"),
+                &out[end..]
+            );
+            out = expanded;
+        }
+        let end = out[start..].find('>').map(|offset| start + offset + 1).unwrap_or(end);
+        let close = out[end..]
+            .find("</headerFooter>")
+            .map(|offset| end + offset)
+            .ok_or_else(|| Error::Xlsx("malformed headerFooter element".to_owned()))?;
+        let mut block = out[end..close].to_owned();
+        for (tag, value) in fields {
+            let escaped = escape_xml(value);
+            match set_xml_element_text(&block, tag, &escaped) {
+                Some(updated) => block = updated,
+                None => {
+                    let _ = write!(block, "<{tag}>{escaped}</{tag}>");
+                }
+            }
+        }
+        return Ok(format!("{}{}{}{}", &out[..end], block, &out[close..], ""));
+    }
+    let mut block = String::from("<headerFooter>");
+    for (tag, value) in fields {
+        let _ = write!(block, "<{tag}>{}</{tag}>", escape_xml(value));
+    }
+    block.push_str("</headerFooter>");
+    let anchor = out
+        .find("<drawing")
+        .or_else(|| out.find("</worksheet>"))
+        .ok_or_else(|| Error::Xlsx("worksheet end tag is missing".to_owned()))?;
+    Ok(format!("{}{}{}", &out[..anchor], block, &out[anchor..]))
+}
+
+/// Turn `A1:R15` into `$A$1:$R$15` (absolute A1 range for print areas).
+#[must_use]
+pub fn absolutize_a1_range(reference: &str) -> String {
+    reference
+        .split(',')
+        .map(|part| {
+            part.split(':')
+                .map(|piece| {
+                    let piece = piece.trim();
+                    if piece.contains('$') {
+                        piece.to_owned()
+                    } else if let Some(digit) = piece.find(|c: char| c.is_ascii_digit()) {
+                        format!("${}${}", &piece[..digit], &piece[digit..])
+                    } else {
+                        piece.to_owned()
+                    }
+                })
+                .collect::<Vec<_>>()
+                .join(":")
+        })
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
 #[cfg(test)]
 mod tcv_trm_tests {
     use super::*;
