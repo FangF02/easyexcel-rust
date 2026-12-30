@@ -87,3 +87,21 @@ easyexcel-cli xlsx-decrypt <in.xlsx> <out.xlsx> <password>
 批注/图片会写出未绑定前缀 → Excel 打不开；现在会自动补 `xmlns:r`。
 
 仍未做：条件格式/数据验证写入、图表 CLI、ArrayFormula 语义。
+
+## 2026-12-30 第三批：剩下的写入差距
+
+| spec 字段 | 说明 |
+|---|---|
+| `dataValidations`: `[{"sheet","sqref","type":"list","items":["是","否"]}]` | 数据验证。也支持 operator/formula1/formula2/allowBlank/showErrorMessage/errorTitle/error/showInputMessage/promptTitle/prompt |
+| `conditionalFormats`: `[{"sheet","sqref":"B8:B12","type":"cellIs","operator":"greaterThan","formula":"0","fillColor":"FFFFC7CE","fontColor":"FF9C0006","bold":true}]` | 条件格式（cellIs/expression），自动建 dxf 并分配 priority |
+| `charts`: `[{"sheet","type":"bar","title":"…","anchor":{"firstRow":17,"firstColumn":0,"lastRow":31,"lastColumn":8},"series":[{"name":"期末","categories":"S!A8:A12","values":"S!E8:E12"}]}]` | 图表（bar/line/pie）：内部用 generation 生成一个含图表的 compiled xlsx，再 `import_chart` 合入模板 |
+| `arrayFormulas`: `[{"sheet","sqref":"A16:B17","formula":"A8:B9*2"}]` | 数组公式：左上格 `<f t="array" ref="…">` |
+
+新子命令：
+
+```
+easyexcel-cli xlsx-array-formulas <file.xlsx>
+# -> {"sheets":[{"name":"QC-1明细表","arrayFormulas":[{"ref":"A16:B17","formula":"A8:B9*2"}]}]}
+```
+
+至此截图里 9 项写侧差距全部有实现。
