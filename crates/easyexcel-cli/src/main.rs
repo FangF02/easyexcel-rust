@@ -388,6 +388,15 @@ fn patch_xlsx(src: &Path, dst: &Path, spec: &Path) -> Result<(), String> {
         .map_err(|e| format!("open template package: {e}"))?;
     let text = std::fs::read_to_string(spec).map_err(|e| format!("read spec {}: {e}", spec.display()))?;
     let doc: Value = serde_json::from_str(&text).map_err(|e| format!("parse spec: {e}"))?;
+    if let Some(inserts) = doc.get("insertRows").and_then(Value::as_array) {
+        for (i, r) in inserts.iter().enumerate() {
+            let sheet = r.get("sheet").and_then(Value::as_str).ok_or_else(|| format!("insertRows[{i}]: missing sheet"))?;
+            let at_row = r.get("atRow").and_then(Value::as_u64).ok_or_else(|| format!("insertRows[{i}]: missing atRow"))? as u32;
+            let count = r.get("count").and_then(Value::as_u64).unwrap_or(1) as u32;
+            pkg.insert_rows(sheet, at_row, count)
+                .map_err(|e| format!("insertRows[{i}] ({sheet} @{at_row}): {e}"))?;
+        }
+    }
     let ops = doc.get("ops").and_then(Value::as_array);
     let mut op_count = 0usize;
     if let Some(ops) = ops {

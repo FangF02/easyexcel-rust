@@ -20,8 +20,9 @@ use super::template_styles::{merge_compiled_styles, merge_compiled_styles_onto};
 use super::template_xml::{
     TemplateCellValue, TemplateMergeRange, append_sparse_rows, apply_column_widths,
     apply_full_calc_on_load, apply_merge_ranges, apply_row_heights, apply_sheet_protection,
-    attribute_value, cell_style_index, escape_xml, remove_merge_ranges, set_cell_style_index,
-    set_cell_value, worksheet_max_row,
+    attribute_value, cell_style_index, escape_xml, insert_rows_in_sheet_xml,
+    remove_merge_ranges, set_cell_style_index, set_cell_value, shift_defined_names_rows,
+    shift_qualified_formula_references, worksheet_max_row,
 };
 
 const WORKBOOK_PATH: &str = "xl/workbook.xml";
@@ -379,6 +380,62 @@ impl OoxmlTemplatePackage {
         let xml = entry_string(&self.entries[index])?;
         let updated = apply_full_calc_on_load(&xml, enabled)?;
         self.entries[index].bytes = updated.into_bytes();
+        Ok(())
+    }
+
+    /// Excel 语义的「插入工作表行」（xlsx）：`at_row`（0 基）及以下的行下移
+    /// `count` 行；公式/合并区/条件格式/数据验证/超链接/自动筛选/定义名称里的行
+    /// 引用跟着调整；新行为空并复制上一行的单元格样式和行属性。
+    ///
+    /// # Errors
+    ///
+    /// 工作表不存在或 XML 结构异常时返回错误。
+    pub fn insert_rows(&mut self, sheet_name: &str, at_row: u32, count: u32) -> Result<()> {
+        if count == 0 {
+            return Ok(());
+        }
+        let path = self.worksheet_path_by_name(sheet_name)?;
+        let start_row_1 = at_row.saturating_add(1);
+        let xml = self.entry_xml(&path)?;
+        let updated = insert_rows_in_sheet_xml(&xml, at_row, count, sheet_name)?;
+        self.entry_mut(&path)?.bytes = updated.into_bytes();
+
+        // Other sheets: only qualified references to this sheet move.
+        let other_paths: Vec<String> = self
+            .entries
+            .iter()
+            .filter(|entry| {
+                let name = entry.name.to_ascii_lowercase();
+                name.starts_with("xl/worksheets/") && name.ends_with(".xml")
+            })
+            .map(|entry| entry.name.clone())
+            .filter(|name| name != &path)
+            .collect();
+        for other in other_paths {
+            let other_xml = self.entry_xml(&other)?;
+            let shifted = shift_qualified_formula_references(
+                &other_xml,
+                sheet_name,
+                start_row_1,
+                count,
+            );
+            if shifted != other_xml {
+                self.entry_mut(&other)?.bytes = shifted.into_bytes();
+            }
+        }
+
+        // Workbook-level defined names (print areas, named ranges).
+        let workbook_index = entry_index(&self.entries, WORKBOOK_PATH)?;
+        let workbook_xml = entry_string(&self.entries[workbook_index])?;
+        let shifted_workbook = shift_defined_names_rows(
+            &workbook_xml,
+            sheet_name,
+            start_row_1,
+            count,
+        );
+        if shifted_workbook != workbook_xml {
+            self.entries[workbook_index].bytes = shifted_workbook.into_bytes();
+        }
         Ok(())
     }
 
