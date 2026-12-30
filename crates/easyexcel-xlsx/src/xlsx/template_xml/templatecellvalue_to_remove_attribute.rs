@@ -576,6 +576,160 @@ pub fn remove_attribute(xml: &str, attribute: &str) -> String {
     xml.replacen(&format!(" {attribute}=\"{current}\""), "", 1)
 }
 
+/// Insert or replace one XML attribute in an open tag.
+fn upsert_attribute(tag: &str, name: &str, value: &str) -> String {
+    let needle = format!(" {name}=\"");
+    if let Some(index) = tag.find(&needle) {
+        let value_start = index + needle.len();
+        if let Some(relative_end) = tag[value_start..].find('\"') {
+            let value_end = value_start + relative_end;
+            return format!("{}{}{}", &tag[..value_start], value, &tag[value_end..]);
+        }
+    }
+    if let Some(index) = tag.rfind("/>" ) {
+        return format!("{} {}=\"{}\"{}", &tag[..index], name, value, &tag[index..]);
+    }
+    if let Some(index) = tag.rfind('>') {
+        return format!("{} {}=\"{}\"{}", &tag[..index], name, value, &tag[index..]);
+    }
+    tag.to_owned()
+}
+
+/// Remove the given A1 merge refs from a worksheet's `mergeCells` element and
+/// fix its `count`; removes the element entirely when no range is left.
+///
+/// # Errors
+///
+/// Returns an error when the mergeCells element is malformed.
+pub fn remove_merge_ranges(xml: &str, refs: &[String]) -> Result<String> {
+    let Some(start) = xml.find("<mergeCells") else {
+        return Ok(xml.to_owned());
+    };
+    let open_end = xml[start..]
+        .find('>')
+        .map(|offset| start + offset + 1)
+        .ok_or_else(|| Error::Xlsx("malformed mergeCells element".to_owned()))?;
+    if xml[start..open_end].ends_with("/>") {
+        return Ok(xml.to_owned());
+    }
+    let close_tag = "</mergeCells>";
+    let close = xml[open_end..]
+        .find(close_tag)
+        .map(|offset| open_end + offset)
+        .ok_or_else(|| Error::Xlsx("malformed mergeCells element".to_owned()))?;
+    let inner = &xml[open_end..close];
+    let mut kept = String::new();
+    let mut count = 0usize;
+    let mut cursor = 0usize;
+    while let Some(relative) = inner[cursor..].find("<mergeCell") {
+        let element_start = cursor + relative;
+        let element_end = inner[element_start..]
+            .find('>')
+            .map(|offset| element_start + offset + 1)
+            .ok_or_else(|| Error::Xlsx("malformed mergeCell element".to_owned()))?;
+        let element = &inner[element_start..element_end];
+        let reference = attribute_value(element, "ref").unwrap_or("");
+        if !refs.iter().any(|candidate| candidate == reference) {
+            kept.push_str(element);
+            count += 1;
+        }
+        cursor = element_end;
+    }
+    let after = &xml[close + close_tag.len()..];
+    if count == 0 {
+        return Ok(format!("{}{}", &xml[..start], after));
+    }
+    Ok(format!(
+        "{}<mergeCells count=\"{count}\">{kept}</mergeCells>{}",
+        &xml[..start], after
+    ))
+}
+
+/// Set row heights in points for zero-based row indexes.
+///
+/// Existing `row` elements get `ht` + `customHeight="1"`; a missing row element
+/// is inserted in sorted position as a self-closing `<row .../>`.
+///
+/// # Errors
+///
+/// Returns an error when a row start tag is malformed.
+pub fn apply_row_heights(xml: &str, heights: &[(u32, f64)]) -> Result<String> {
+    let mut out = xml.to_owned();
+    for &(row_index, height) in heights {
+        let row = row_index.saturating_add(1);
+        let needle = format!("<row r=\"{row}\"");
+        let height_text = format!("{height}");
+        if let Some(position) = out.find(&needle) {
+            let tag_end = out[position..]
+                .find('>')
+                .map(|offset| position + offset + 1)
+                .ok_or_else(|| Error::Xlsx("malformed row start tag".to_owned()))?;
+            let tag = out[position..tag_end].to_owned();
+            let mut new_tag = upsert_attribute(&tag, "ht", &height_text);
+            new_tag = upsert_attribute(&new_tag, "customHeight", "1");
+            out = format!("{}{}{}", &out[..position], new_tag, &out[tag_end..]);
+            continue;
+        }
+        let new_row = format!(
+            "<row r=\"{row}\" ht=\"{height_text}\" customHeight=\"1\"/>"
+        );
+        let mut insert_at = None;
+        let mut search = 0usize;
+        while let Some(relative) = out[search..].find("<row ") {
+            let start = search + relative;
+            let end = out[start..]
+                .find('>')
+                .map(|offset| start + offset + 1)
+                .unwrap_or(out.len());
+            if let Some(value) = attribute_value(&out[start..end], "r")
+                .and_then(|value| value.parse::<usize>().ok())
+            {
+                if value > row as usize {
+                    insert_at = Some(start);
+                    break;
+                }
+            }
+            search = end;
+        }
+        let at = insert_at
+            .or_else(|| out.find("</sheetData>"))
+            .ok_or_else(|| Error::Xlsx("worksheet does not contain sheetData".to_owned()))?;
+        out = format!("{}{}{}", &out[..at], new_row, &out[at..]);
+    }
+    Ok(out)
+}
+
+/// Set `calcPr@fullCalcOnLoad` on workbook XML (insert calcPr when missing).
+///
+/// # Errors
+///
+/// Returns an error when the workbook root end tag is missing.
+pub fn apply_full_calc_on_load(workbook_xml: &str, enabled: bool) -> Result<String> {
+    let value = if enabled { "1" } else { "0" };
+    if let Some(start) = workbook_xml.find("<calcPr") {
+        let end = workbook_xml[start..]
+            .find('>')
+            .map(|offset| start + offset + 1)
+            .ok_or_else(|| Error::Xlsx("malformed calcPr element".to_owned()))?;
+        let tag = workbook_xml[start..end].to_owned();
+        let new_tag = upsert_attribute(&tag, "fullCalcOnLoad", value);
+        return Ok(format!(
+            "{}{}{}",
+            &workbook_xml[..start],
+            new_tag,
+            &workbook_xml[end..]
+        ));
+    }
+    let end = workbook_xml
+        .rfind("</workbook>")
+        .ok_or_else(|| Error::Xlsx("workbook end tag is missing".to_owned()))?;
+    Ok(format!(
+        "{}<calcPr fullCalcOnLoad=\"{value}\"/>{}",
+        &workbook_xml[..end],
+        &workbook_xml[end..]
+    ))
+}
+
 #[cfg(test)]
 mod tcv_trm_tests {
     use super::*;

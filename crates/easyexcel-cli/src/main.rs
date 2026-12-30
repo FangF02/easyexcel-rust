@@ -15,7 +15,7 @@ use easyexcel_model::model::addr::CellAddress;
 use easyexcel_model::model::styles::{CellStyle, Color, FillPattern};
 use easyexcel_model::model::styles::{BorderStyle, Borders, HAlign, VAlign};
 use easyexcel_model::model::{
-    Cell, CellError, CellRange, CellValue, ColInfo, FrozenPanes, RowInfo, Sheet, Visibility, Workbook,
+    Cell, CellError, CellRange, CellValue, MergeRange, ColInfo, FrozenPanes, RowInfo, Sheet, Visibility, Workbook,
 };
 use easyexcel_xlsx::xlsx::template_xml::TemplateCellValue;
 use easyexcel_xlsx::OoxmlTemplatePackage;
@@ -388,24 +388,105 @@ fn patch_xlsx(src: &Path, dst: &Path, spec: &Path) -> Result<(), String> {
         .map_err(|e| format!("open template package: {e}"))?;
     let text = std::fs::read_to_string(spec).map_err(|e| format!("read spec {}: {e}", spec.display()))?;
     let doc: Value = serde_json::from_str(&text).map_err(|e| format!("parse spec: {e}"))?;
-    let ops = doc.get("ops").and_then(Value::as_array).ok_or_else(|| "spec must have an ops array".to_owned())?;
-    for (i, op) in ops.iter().enumerate() {
-        let sheet = op.get("sheet").and_then(Value::as_str).ok_or_else(|| format!("op {i}: missing sheet"))?;
-        let cell = op.get("cell").and_then(Value::as_str).ok_or_else(|| format!("op {i}: missing cell"))?;
-        let addr = CellAddress::parse_a1(cell).ok_or_else(|| format!("op {i}: bad cell {cell:?}"))?;
-        let value = patch_cell_value(op).map_err(|e| format!("op {i}: {e}"))?;
-        pkg.set_cell(sheet, addr.row, addr.col as u16, &value)
-            .map_err(|e| format!("op {i} ({sheet}!{cell}): {e}"))?;
-        if op.get("numberFormat").and_then(Value::as_str) == Some("General") {
-            pkg.set_cell_number_format_general(sheet, addr.row, addr.col as u16)
-                .map_err(|e| format!("op {i} ({sheet}!{cell}) numberFormat: {e}"))?;
+    let ops = doc.get("ops").and_then(Value::as_array);
+    let mut op_count = 0usize;
+    if let Some(ops) = ops {
+        for (i, op) in ops.iter().enumerate() {
+            let sheet = op.get("sheet").and_then(Value::as_str).ok_or_else(|| format!("op {i}: missing sheet"))?;
+            let cell = op.get("cell").and_then(Value::as_str).ok_or_else(|| format!("op {i}: missing cell"))?;
+            let addr = CellAddress::parse_a1(cell).ok_or_else(|| format!("op {i}: bad cell {cell:?}"))?;
+            let value = patch_cell_value(op).map_err(|e| format!("op {i}: {e}"))?;
+            pkg.set_cell(sheet, addr.row, addr.col as u16, &value)
+                .map_err(|e| format!("op {i} ({sheet}!{cell}): {e}"))?;
+            if op.get("numberFormat").and_then(Value::as_str) == Some("General") {
+                pkg.set_cell_number_format_general(sheet, addr.row, addr.col as u16)
+                    .map_err(|e| format!("op {i} ({sheet}!{cell}) numberFormat: {e}"))?;
+            }
+            op_count += 1;
+        }
+    }
+    // external workbook links (xl/externalLinks/externalLinkN.xml + rels + externalReferences)
+    if let Some(links) = doc.get("externalLinks").and_then(Value::as_array) {
+        for (i, link) in links.iter().enumerate() {
+            let target = link
+                .get("target")
+                .and_then(Value::as_str)
+                .ok_or_else(|| format!("externalLinks[{i}]: missing target"))?;
+            let names: Vec<String> = link
+                .get("sheetNames")
+                .and_then(Value::as_array)
+                .map(|a| a.iter().filter_map(Value::as_str).map(str::to_owned).collect())
+                .unwrap_or_default();
+            pkg.add_external_link(target, &names)
+                .map_err(|e| format!("externalLinks[{i}] {target}: {e}"))?;
+        }
+    }
+    if let Some(flag) = doc.get("fullCalcOnLoad").and_then(Value::as_bool) {
+        pkg.set_full_calc_on_load(flag)
+            .map_err(|e| format!("fullCalcOnLoad: {e}"))?;
+    }
+    if let Some(merges) = doc.get("merges") {
+        if let Some(add) = merges.get("add").and_then(Value::as_array) {
+            for (i, m) in add.iter().enumerate() {
+                let sheet = m.get("sheet").and_then(Value::as_str).ok_or_else(|| format!("merges.add[{i}]: missing sheet"))?;
+                let first_row = m.get("firstRow").and_then(Value::as_u64).ok_or_else(|| format!("merges.add[{i}]: missing firstRow"))? as u32;
+                let last_row = m.get("lastRow").and_then(Value::as_u64).ok_or_else(|| format!("merges.add[{i}]: missing lastRow"))? as u32;
+                let first_column = m.get("firstColumn").and_then(Value::as_u64).ok_or_else(|| format!("merges.add[{i}]: missing firstColumn"))? as u16;
+                let last_column = m.get("lastColumn").and_then(Value::as_u64).ok_or_else(|| format!("merges.add[{i}]: missing lastColumn"))? as u16;
+                pkg.add_merge_ranges(sheet, &[MergeRange { first_row, last_row, first_column, last_column }])
+                    .map_err(|e| format!("merges.add[{i}] ({sheet}): {e}"))?;
+            }
+        }
+        if let Some(remove) = merges.get("remove").and_then(Value::as_array) {
+            for (i, m) in remove.iter().enumerate() {
+                let sheet = m.get("sheet").and_then(Value::as_str).ok_or_else(|| format!("merges.remove[{i}]: missing sheet"))?;
+                let reference = m.get("ref").and_then(Value::as_str).ok_or_else(|| format!("merges.remove[{i}]: missing ref"))?;
+                pkg.remove_merge_ranges(sheet, &[reference.to_owned()])
+                    .map_err(|e| format!("merges.remove[{i}] ({sheet} {reference}): {e}"))?;
+            }
+        }
+    }
+    if let Some(copies) = doc.get("styleCopies").and_then(Value::as_array) {
+        for (i, c) in copies.iter().enumerate() {
+            let sheet = c.get("sheet").and_then(Value::as_str).ok_or_else(|| format!("styleCopies[{i}]: missing sheet"))?;
+            let from = c.get("from").and_then(Value::as_str).ok_or_else(|| format!("styleCopies[{i}]: missing from"))?;
+            let to: Vec<String> = c.get("to").and_then(Value::as_array)
+                .map(|a| a.iter().filter_map(Value::as_str).map(str::to_owned).collect())
+                .ok_or_else(|| format!("styleCopies[{i}]: missing to"))?;
+            pkg.copy_cell_styles(sheet, from, &to)
+                .map_err(|e| format!("styleCopies[{i}] ({sheet} {from}): {e}"))?;
+        }
+    }
+    if let Some(rows) = doc.get("rowHeights").and_then(Value::as_array) {
+        let mut by_sheet: std::collections::BTreeMap<String, Vec<(u32, f64)>> = std::collections::BTreeMap::new();
+        for (i, r) in rows.iter().enumerate() {
+            let sheet = r.get("sheet").and_then(Value::as_str).ok_or_else(|| format!("rowHeights[{i}]: missing sheet"))?.to_owned();
+            let row = r.get("row").and_then(Value::as_u64).ok_or_else(|| format!("rowHeights[{i}]: missing row"))? as u32;
+            let height = r.get("height").and_then(Value::as_f64).ok_or_else(|| format!("rowHeights[{i}]: missing height"))?;
+            by_sheet.entry(sheet).or_default().push((row, height));
+        }
+        for (sheet, heights) in by_sheet {
+            pkg.set_row_heights(&sheet, &heights)
+                .map_err(|e| format!("rowHeights ({sheet}): {e}"))?;
+        }
+    }
+    if let Some(cols) = doc.get("columnWidths").and_then(Value::as_array) {
+        let mut by_sheet: std::collections::BTreeMap<String, Vec<(u16, u16)>> = std::collections::BTreeMap::new();
+        for (i, c) in cols.iter().enumerate() {
+            let sheet = c.get("sheet").and_then(Value::as_str).ok_or_else(|| format!("columnWidths[{i}]: missing sheet"))?.to_owned();
+            let column = c.get("column").and_then(Value::as_u64).ok_or_else(|| format!("columnWidths[{i}]: missing column"))? as u16;
+            let width = c.get("width").and_then(Value::as_f64).ok_or_else(|| format!("columnWidths[{i}]: missing width"))?.round() as u16;
+            by_sheet.entry(sheet).or_default().push((column, width));
+        }
+        for (sheet, widths) in by_sheet {
+            pkg.apply_sheet_layout(&sheet, &widths, &[])
+                .map_err(|e| format!("columnWidths ({sheet}): {e}"))?;
         }
     }
     pkg.save_to_path(dst).map_err(|e| format!("save {}: {e}", dst.display()))?;
-    println!("patched {} ops -> {}", ops.len(), dst.display());
+    println!("patched {op_count} ops -> {}", dst.display());
     Ok(())
 }
-
 
 fn color_from_json(v: &Value) -> Color {
     let Some(obj) = v.as_object() else { return Color::AUTO };

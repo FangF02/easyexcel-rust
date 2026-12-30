@@ -3,6 +3,7 @@
 //! 本模块负责工作表部件定位、创建、行追加、布局修改和样式表合并，
 //! 不依赖 `EasyExcel` builder、listener、annotation 或门面值类型。
 
+use std::fmt::Write as _;
 use std::io::Write;
 use std::ops::{Deref, DerefMut};
 use std::path::Path;
@@ -18,8 +19,9 @@ use super::template_fill::{
 use super::template_styles::{merge_compiled_styles, merge_compiled_styles_onto};
 use super::template_xml::{
     TemplateCellValue, TemplateMergeRange, append_sparse_rows, apply_column_widths,
-    apply_merge_ranges, apply_sheet_protection, attribute_value, cell_style_index, escape_xml,
-    set_cell_style_index, set_cell_value, worksheet_max_row,
+    apply_full_calc_on_load, apply_merge_ranges, apply_row_heights, apply_sheet_protection,
+    attribute_value, cell_style_index, escape_xml, remove_merge_ranges, set_cell_style_index,
+    set_cell_value, worksheet_max_row,
 };
 
 const WORKBOOK_PATH: &str = "xl/workbook.xml";
@@ -292,6 +294,148 @@ impl OoxmlTemplatePackage {
         if new_styles != styles_xml {
             self.entry_mut(STYLES_PATH)?.bytes = new_styles.into_bytes();
         }
+        Ok(())
+    }
+
+    /// 注册一个外部工作簿链接：写 `xl/externalLinks/externalLinkN.xml`、它的
+    /// rels、`workbook.xml` 的 `<externalReferences>`、workbook rels 和 content type。
+    ///
+    /// 返回 workbook 级 relationship id（`<externalReference r:id="…">` 用）。
+    /// 公式本身仍是普通公式文本（`set_cell` 的 `TemplateCellValue::Formula`），
+    /// Excel 通过这个部件解析 `'[附注.xlsx]Sheet'!A1`。没有它 Excel 会报坏链。
+    ///
+    /// # Errors
+    ///
+    /// 缺少 workbook / rels / content types 条目，或 XML 结构异常时返回错误。
+    pub fn add_external_link(&mut self, target: &str, sheet_names: &[String]) -> Result<String> {
+        let number = next_part_number(&self.entries, "xl/externalLinks/externalLink", ".xml");
+        let part = format!("xl/externalLinks/externalLink{number}.xml");
+        let rels_part = format!("xl/externalLinks/_rels/externalLink{number}.xml.rels");
+        let mut names = String::new();
+        for name in sheet_names {
+            let _ = write!(names, "<sheetName val=\"{}\"/>", escape_xml(name));
+        }
+        let external_link_xml = format!(
+            concat!(
+                r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
+                r#"<externalLink xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" "#,
+                r#"xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">"#,
+                r#"<externalBook r:id="rId1"><sheetNames>{names}</sheetNames></externalBook></externalLink>"#
+            ),
+            names = names
+        );
+        let external_rels_xml = format!(
+            concat!(
+                r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
+                r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">"#,
+                r#"<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/externalLinkPath" Target="{target}" TargetMode="External"/>"#,
+                r#"</Relationships>"#
+            ),
+            target = escape_xml(target)
+        );
+
+        let workbook_index = entry_index(&self.entries, WORKBOOK_PATH)?;
+        let rels_index = entry_index(&self.entries, WORKBOOK_RELS_PATH)?;
+        let workbook_xml = entry_string(&self.entries[workbook_index])?;
+        let rels_xml = entry_string(&self.entries[rels_index])?;
+        let relationship_id = next_relationship_id(&rels_xml);
+        let relationship = format!(
+            r#"<Relationship Id="{relationship_id}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/externalLink" Target="externalLinks/externalLink{number}.xml"/>"#
+        );
+        let updated_rels = insert_before_close_tag(&rels_xml, "</Relationships>", &relationship)?;
+        let reference = format!(r#"<externalReference xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" r:id="{relationship_id}"/>"#);
+        let updated_workbook = insert_external_reference(&workbook_xml, &reference)?;
+        self.entries[workbook_index].bytes = updated_workbook.into_bytes();
+        self.entries[rels_index].bytes = updated_rels.into_bytes();
+        ensure_content_type_override(
+            &mut self.entries,
+            &format!("/{part}"),
+            "application/vnd.openxmlformats-officedocument.spreadsheetml.externalLink+xml",
+        )?;
+        self.entries.push(OoxmlZipEntry {
+            name: part,
+            is_dir: false,
+            compression: CompressionMethod::Deflated,
+            unix_mode: None,
+            bytes: external_link_xml.into_bytes(),
+        });
+        self.entries.push(OoxmlZipEntry {
+            name: rels_part,
+            is_dir: false,
+            compression: CompressionMethod::Deflated,
+            unix_mode: None,
+            bytes: external_rels_xml.into_bytes(),
+        });
+        Ok(relationship_id)
+    }
+
+    /// 设置 workbook 的 `calcPr@fullCalcOnLoad`（改完公式后让 Excel 全量重算）。
+    ///
+    /// # Errors
+    ///
+    /// 缺少 workbook 条目或 XML 结构异常时返回错误。
+    pub fn set_full_calc_on_load(&mut self, enabled: bool) -> Result<()> {
+        let index = entry_index(&self.entries, WORKBOOK_PATH)?;
+        let xml = entry_string(&self.entries[index])?;
+        let updated = apply_full_calc_on_load(&xml, enabled)?;
+        self.entries[index].bytes = updated.into_bytes();
+        Ok(())
+    }
+
+    /// 给工作表添加合并区域（已存在的 ref 不重复添加）。
+    ///
+    /// # Errors
+    ///
+    /// 工作表不存在或 XML 结构异常时返回错误。
+    pub fn add_merge_ranges(&mut self, sheet_name: &str, ranges: &[TemplateMergeRange]) -> Result<()> {
+        let path = self.worksheet_path_by_name(sheet_name)?;
+        let xml = self.entry_xml(&path)?;
+        let updated = apply_merge_ranges(&xml, ranges)?;
+        self.entry_mut(&path)?.bytes = updated.into_bytes();
+        Ok(())
+    }
+
+    /// 按 A1 ref（如 `A1:B2`）删除合并区域并修正 `count`。
+    ///
+    /// # Errors
+    ///
+    /// 工作表不存在或 mergeCells XML 异常时返回错误。
+    pub fn remove_merge_ranges(&mut self, sheet_name: &str, refs: &[String]) -> Result<()> {
+        let path = self.worksheet_path_by_name(sheet_name)?;
+        let xml = self.entry_xml(&path)?;
+        let updated = remove_merge_ranges(&xml, refs)?;
+        self.entry_mut(&path)?.bytes = updated.into_bytes();
+        Ok(())
+    }
+
+    /// 把 `source` 单元格的样式索引（`s` 属性）复制到 `targets` 的各个单元格。
+    ///
+    /// # Errors
+    ///
+    /// 源单元格不存在 / 无样式，或目标单元格不存在时返回错误。
+    pub fn copy_cell_styles(&mut self, sheet_name: &str, source: &str, targets: &[String]) -> Result<()> {
+        let path = self.worksheet_path_by_name(sheet_name)?;
+        let mut xml = self.entry_xml(&path)?;
+        let style = cell_style_index(&xml, source)
+            .ok_or_else(|| Error::Xlsx(format!("source cell {source} has no style")))?;
+        let style = u32::try_from(style).unwrap_or(u32::MAX);
+        for target in targets {
+            xml = set_cell_style_index(&xml, target, style)?;
+        }
+        self.entry_mut(&path)?.bytes = xml.into_bytes();
+        Ok(())
+    }
+
+    /// 设置若干行的行高（点）；不存在 row 元素会按排序位置插入。
+    ///
+    /// # Errors
+    ///
+    /// 工作表不存在或 row 标签异常时返回错误。
+    pub fn set_row_heights(&mut self, sheet_name: &str, heights: &[(u32, f64)]) -> Result<()> {
+        let path = self.worksheet_path_by_name(sheet_name)?;
+        let xml = self.entry_xml(&path)?;
+        let updated = apply_row_heights(&xml, heights)?;
+        self.entry_mut(&path)?.bytes = updated.into_bytes();
         Ok(())
     }
 
@@ -1296,6 +1440,44 @@ fn next_numeric_attribute(xml: &str, marker: &str) -> usize {
         offset = start;
     }
     maximum.saturating_add(1)
+}
+
+
+fn insert_external_reference(workbook_xml: &str, reference: &str) -> Result<String> {
+    if let Some(start) = workbook_xml.find("<externalReferences") {
+        let open_end = workbook_xml[start..]
+            .find('>')
+            .map(|offset| start + offset + 1)
+            .ok_or_else(|| Error::Xlsx("malformed externalReferences element".to_owned()))?;
+        if workbook_xml[start..open_end].ends_with("/>") {
+            return Ok(format!(
+                "{}<externalReferences>{reference}</externalReferences>{}",
+                &workbook_xml[..start],
+                &workbook_xml[open_end..]
+            ));
+        }
+        return insert_before_close_tag(workbook_xml, "</externalReferences>", reference);
+    }
+    if let Some(position) = workbook_xml.find("</sheets>") {
+        let at = position + "</sheets>".len();
+        return Ok(format!(
+            "{}<externalReferences>{reference}</externalReferences>{}",
+            &workbook_xml[..at],
+            &workbook_xml[at..]
+        ));
+    }
+    for anchor in ["<definedNames", "<calcPr", "</workbook>"] {
+        if let Some(position) = workbook_xml.find(anchor) {
+            return Ok(format!(
+                "{}<externalReferences>{reference}</externalReferences>{}",
+                &workbook_xml[..position],
+                &workbook_xml[position..]
+            ));
+        }
+    }
+    Err(Error::Xlsx(
+        "workbook XML has no insertion point for externalReferences".to_owned(),
+    ))
 }
 
 fn insert_before_close_tag(xml: &str, close_tag: &str, fragment: &str) -> Result<String> {
@@ -3377,5 +3559,91 @@ mod tests {
         assert!(result.is_err());
         // 包应保持原状
         assert_eq!(pkg.sheet_names().unwrap(), vec!["Sheet1"]);
+    }
+
+    // ── gap-list additions ────────────────────────────────────────────────
+
+    #[test]
+    fn external_link_registers_part_rels_reference_and_content_type() {
+        let mut pkg = minimal_template_package();
+        let rid = pkg
+            .add_external_link("附注模版.xlsx", &["Sheet1".to_owned(), "S2".to_owned()])
+            .expect("external link");
+        assert_eq!(rid, "rId3");
+        let part = pkg
+            .entries
+            .iter()
+            .find(|e| e.name == "xl/externalLinks/externalLink1.xml")
+            .expect("externalLink part");
+        let xml = String::from_utf8(part.bytes.clone()).unwrap();
+        assert!(xml.contains("sheetName val=\"Sheet1\""));
+        assert!(xml.contains("sheetName val=\"S2\""));
+        let rels = pkg
+            .entries
+            .iter()
+            .find(|e| e.name == "xl/externalLinks/_rels/externalLink1.xml.rels")
+            .expect("externalLink rels");
+        assert!(String::from_utf8(rels.bytes.clone()).unwrap().contains("Target=\"附注模版.xlsx\""));
+        let workbook = pkg.entries.iter().find(|e| e.name == "xl/workbook.xml").unwrap();
+        let wb = String::from_utf8(workbook.bytes.clone()).unwrap();
+        assert!(wb.contains("<externalReferences>"));
+        assert!(wb.contains("r:id=\"rId3\""));
+        let content = pkg.entries.iter().find(|e| e.name == "[Content_Types].xml").unwrap();
+        assert!(String::from_utf8(content.bytes.clone()).unwrap().contains("/xl/externalLinks/externalLink1.xml"));
+        let bytes = pkg.to_bytes().unwrap();
+        let reloaded = OoxmlTemplatePackage::from_bytes(&bytes).unwrap();
+        assert_eq!(reloaded.sheet_names().unwrap(), vec!["Sheet1"]);
+    }
+
+    #[test]
+    fn full_calc_on_load_adds_and_updates_calcpr() {
+        let mut pkg = minimal_template_package();
+        pkg.set_full_calc_on_load(true).unwrap();
+        let xml = pkg.entry_xml("xl/workbook.xml").unwrap();
+        assert!(xml.contains("<calcPr fullCalcOnLoad=\"1\"/>"));
+        pkg.set_full_calc_on_load(false).unwrap();
+        let xml = pkg.entry_xml("xl/workbook.xml").unwrap();
+        assert!(xml.contains("fullCalcOnLoad=\"0\""));
+    }
+
+    #[test]
+    fn merge_ranges_can_be_added_and_removed() {
+        let mut pkg = minimal_template_package();
+        let range = crate::xlsx::template_xml::TemplateMergeRange {
+            first_row: 0,
+            last_row: 1,
+            first_column: 0,
+            last_column: 1,
+        };
+        pkg.add_merge_ranges("Sheet1", &[range]).unwrap();
+        let xml = pkg.entry_xml("xl/worksheets/sheet1.xml").unwrap();
+        assert!(xml.contains("<mergeCells count=\"1\"><mergeCell ref=\"A1:B2\"/></mergeCells>"));
+        pkg.remove_merge_ranges("Sheet1", &["A1:B2".to_owned()]).unwrap();
+        let xml = pkg.entry_xml("xl/worksheets/sheet1.xml").unwrap();
+        assert!(!xml.contains("mergeCells"));
+    }
+
+    #[test]
+    fn copy_cell_styles_copies_style_index() {
+        let mut pkg = minimal_template_package();
+        pkg.set_cell("Sheet1", 0, 0, &TemplateCellValue::Text("a".to_owned())).unwrap();
+        pkg.set_cell("Sheet1", 0, 1, &TemplateCellValue::Text("b".to_owned())).unwrap();
+        let xml = pkg.entry_xml("xl/worksheets/sheet1.xml").unwrap();
+        let styled = crate::xlsx::template_xml::set_cell_style_index(&xml, "A1", 1).unwrap();
+        pkg.entry_mut("xl/worksheets/sheet1.xml").unwrap().bytes = styled.into_bytes();
+        pkg.copy_cell_styles("Sheet1", "A1", &["B1".to_owned()]).unwrap();
+        let xml = pkg.entry_xml("xl/worksheets/sheet1.xml").unwrap();
+        assert_eq!(crate::xlsx::template_xml::cell_style_index(&xml, "B1"), Some(1));
+    }
+
+    #[test]
+    fn row_heights_update_existing_row_and_insert_missing_row() {
+        let mut pkg = minimal_template_package();
+        pkg.set_cell("Sheet1", 4, 0, &TemplateCellValue::Text("x".to_owned())).unwrap();
+        pkg.set_row_heights("Sheet1", &[(4, 22.5), (7, 30.0)]).unwrap();
+        let xml = pkg.entry_xml("xl/worksheets/sheet1.xml").unwrap();
+        assert!(xml.contains("ht=\"22.5\""));
+        assert!(xml.contains("customHeight=\"1\""));
+        assert!(xml.contains("<row r=\"8\" ht=\"30\" customHeight=\"1\"/>"));
     }
 }
