@@ -82,3 +82,17 @@ defaultColWidth / defaultRowHeight / rows / columns / tableCount / opaquePartCou
 - **只在 AuditAuto 当前读写流程里用**：缺口不影响（已 42/42 验证）。
 - **要把底稿诊断（wpdiff）也迁完**：先补 R1–R2（条件格式/数据验证），再补 R3/R4/R7/R9/R12/R20。
 - **要当通用 openpyxl 编辑替代**：先补 W1–W4（样式、行列操作、sheet 操作），再补 R 类读取。
+
+## 6. 更新 2026-12-30 — 外链 skill 的 P0 已补齐
+
+| P0 项 | 状态 | 实现 |
+|---|---|---|
+| externalLink 部件 | ✅ | `OoxmlTemplatePackage::add_external_link` + CLI `externalLinks` |
+| xlsx insert_rows | ✅ | `OoxmlTemplatePackage::insert_rows` + CLI `insertRows` |
+| merge / unmerge | ✅ | `add_merge_ranges` / `remove_merge_ranges` + CLI `merges` |
+| 样式复制 | ✅ | `copy_cell_styles`（复制 s 索引） + CLI `styleCopies` |
+| fullCalcOnLoad 写入 | ✅ | `set_full_calc_on_load` + CLI `fullCalcOnLoad` |
+| 列宽 / 行高写入 | ✅ | `apply_sheet_layout`（列宽，已暴露 CLI `columnWidths`） / `set_row_heights` + CLI `rowHeights` |
+
+用法见 `docs/xlsx-gap-p0-usage.md`。仍未补（P1）：ArrayFormula 语义、
+现有簿加 sheet/加列、externalLinks 读取（dump 还没有该字段）、冻结/页面设置写入等。
