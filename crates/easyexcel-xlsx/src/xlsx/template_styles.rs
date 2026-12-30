@@ -407,6 +407,231 @@ fn replace_attribute(xml: &mut String, name: &str, replacement: &str) -> Result<
     Ok(())
 }
 
+/// Partial style change applied on top of an existing cell style (`cellXfs`
+/// entry).  Only the set fields are changed; everything else stays as the base.
+#[derive(Debug, Default, Clone)]
+pub struct StylePatch {
+    /// Bold font.
+    pub bold: Option<bool>,
+    /// Italic font.
+    pub italic: Option<bool>,
+    /// Font size in points.
+    pub font_size: Option<f64>,
+    /// Font name.
+    pub font_name: Option<String>,
+    /// Font colour as ARGB (`FFFF0000`) or RGB (`FF0000`).
+    pub font_color: Option<String>,
+    /// Solid fill colour as ARGB/RGB.
+    pub fill_color: Option<String>,
+    /// Horizontal alignment (`left`/`center`/`right`).
+    pub horizontal: Option<String>,
+    /// Vertical alignment (`top`/`center`/`bottom`).
+    pub vertical: Option<String>,
+    /// Wrap text.
+    pub wrap_text: Option<bool>,
+    /// Number format code (e.g. `0.00`, `#,##0.00`).
+    pub number_format: Option<String>,
+}
+
+fn style_escape(value: &str) -> String {
+    value
+        .replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+}
+
+fn style_attr(element: &str, name: &str) -> Option<String> {
+    let marker = format!("{name}=\"");
+    let start = element.find(&marker)? + marker.len();
+    let end = start + element[start..].find('"')?;
+    Some(element[start..end].to_owned())
+}
+
+fn upsert_style_attr(element: &mut String, name: &str, value: &str) -> Result<()> {
+    if replace_attribute(element, name, value).is_ok() {
+        return Ok(());
+    }
+    let end = if element.ends_with("/>") {
+        element.len() - 2
+    } else {
+        element
+            .find('>')
+            .ok_or_else(|| Error::Xlsx("malformed style element".to_owned()))?
+    };
+    element.insert_str(end, &format!(" {name}=\"{value}\""));
+    Ok(())
+}
+
+fn remove_style_child(element: &mut String, tag: &str) {
+    let open = format!("<{tag}");
+    if let Some(start) = element.find(&open) {
+        let after = element.as_bytes().get(start + open.len()).copied();
+        if matches!(after, Some(b' ' | b'>' | b'/' | b'\t' | b'\n' | b'\r')) {
+            if let Some(end) = element[start..].find('>').map(|offset| start + offset + 1) {
+                if element[start..end].ends_with("/>") {
+                    element.replace_range(start..end, "");
+                } else if let Some(close) = element[end..].find(&format!("</{tag}>")).map(|offset| end + offset + tag.len() + 3) {
+                    element.replace_range(start..close, "");
+                }
+            }
+        }
+    }
+}
+
+fn insert_style_child(element: &mut String, child: &str) -> Result<()> {
+    if element.ends_with("/>") {
+        let cut = element.len() - 2;
+        let head = element[..cut].trim_end().to_owned();
+        *element = format!("{head}>{child}</{}>", element["<font".len()..].split_whitespace().next().unwrap_or("font").trim_end_matches('>'));
+        return Ok(());
+    }
+    if let Some(close) = element.rfind("</") {
+        element.insert_str(close, child);
+        return Ok(());
+    }
+    Ok(())
+}
+
+fn style_bool_tag(font: &mut String, tag: &str, on: bool) {
+    if on {
+        if font.contains(&format!("<{tag}")) {
+            return;
+        }
+        let insert = font.find('>').map(|offset| offset + 1).unwrap_or(font.len());
+        font.insert_str(insert, &format!("<{tag}/>"));
+    } else {
+        remove_style_child(font, tag);
+    }
+}
+
+fn style_replace_child(font: &mut String, tag: &str, new_child: &str) {
+    remove_style_child(font, tag);
+    let insert = font.find('>').map(|offset| offset + 1).unwrap_or(font.len());
+    font.insert_str(insert, new_child);
+}
+
+/// Create a new `cellXfs` style derived from `base_style` with `patch` applied.
+/// Returns `(new_styles_xml, new_style_index)`.
+///
+/// # Errors
+///
+/// Returns an error when styles.xml lacks `cellXfs` or the base style is out of
+/// range.
+pub fn apply_style_patch(
+    styles_xml: &str,
+    base_style: u32,
+    patch: &StylePatch,
+) -> Result<(String, u32)> {
+    let mut xml = styles_xml.to_owned();
+    let xfs = collection_elements(&xml, "cellXfs", "xf")?;
+    let base = xfs
+        .get(base_style as usize)
+        .ok_or_else(|| Error::Xlsx(format!("base style index {base_style} is out of range")))?
+        .clone();
+    let mut xf = base;
+
+    let has_font = patch.bold.is_some()
+        || patch.italic.is_some()
+        || patch.font_size.is_some()
+        || patch.font_name.is_some()
+        || patch.font_color.is_some();
+    if has_font {
+        let fonts = collection_elements(&xml, "fonts", "font")?;
+        let font_id = style_attr(&xf, "fontId").and_then(|v| v.parse::<usize>().ok()).unwrap_or(0);
+        let mut font = fonts.get(font_id).cloned().unwrap_or_else(|| "<font></font>".to_owned());
+        if let Some(on) = patch.bold { style_bool_tag(&mut font, "b", on); }
+        if let Some(on) = patch.italic { style_bool_tag(&mut font, "i", on); }
+        if let Some(size) = patch.font_size {
+            style_replace_child(&mut font, "sz", &format!("<sz val=\"{size}\"/>"));
+        }
+        if let Some(name) = &patch.font_name {
+            style_replace_child(&mut font, "name", &format!("<name val=\"{}\"/>", style_escape(name)));
+        }
+        if let Some(color) = &patch.font_color {
+            let argb = if color.len() == 6 { format!("FF{color}") } else { color.clone() };
+            style_replace_child(&mut font, "color", &format!("<color rgb=\"{argb}\"/>"));
+        }
+        let new_index = fonts.len();
+        xml = append_collection(&xml, "fonts", "font", &[font])?;
+        upsert_style_attr(&mut xf, "fontId", &new_index.to_string())?;
+    }
+
+    if let Some(color) = &patch.fill_color {
+        let fills = collection_elements(&xml, "fills", "fill")?;
+        let fill_id = style_attr(&xf, "fillId").and_then(|v| v.parse::<usize>().ok()).unwrap_or(0);
+        let _base_fill = fills.get(fill_id);
+        let argb = if color.len() == 6 { format!("FF{color}") } else { color.clone() };
+        let fill = format!(
+            "<fill><patternFill patternType=\"solid\"><fgColor rgb=\"{argb}\"/><bgColor indexed=\"64\"/></patternFill></fill>"
+        );
+        let new_index = fills.len();
+        xml = append_collection(&xml, "fills", "fill", &[fill])?;
+        upsert_style_attr(&mut xf, "fillId", &new_index.to_string())?;
+        upsert_style_attr(&mut xf, "applyFill", "1")?;
+    }
+
+    if patch.horizontal.is_some() || patch.vertical.is_some() || patch.wrap_text.is_some() {
+        let alignment_start = xf.find("<alignment");
+        match alignment_start {
+            Some(start) => {
+                let end = xf[start..].find('>').map(|offset| start + offset + 1).unwrap_or(xf.len());
+                let mut alignment = xf[start..end].to_owned();
+                if let Some(horizontal) = &patch.horizontal { upsert_style_attr(&mut alignment, "horizontal", horizontal)?; }
+                if let Some(vertical) = &patch.vertical { upsert_style_attr(&mut alignment, "vertical", vertical)?; }
+                if let Some(wrap) = patch.wrap_text { upsert_style_attr(&mut alignment, "wrapText", if wrap { "1" } else { "0" })?; }
+                xf.replace_range(start..end, &alignment);
+            }
+            None => {
+                let mut alignment = String::from("<alignment");
+                if let Some(horizontal) = &patch.horizontal { alignment.push_str(&format!(" horizontal=\"{horizontal}\"")); }
+                if let Some(vertical) = &patch.vertical { alignment.push_str(&format!(" vertical=\"{vertical}\"")); }
+                if let Some(wrap) = patch.wrap_text { alignment.push_str(&format!(" wrapText=\"{}\"", if wrap { 1 } else { 0 })); }
+                alignment.push_str("/>");
+                if xf.ends_with("/>") {
+                    let cut = xf.len() - 2;
+                    let head = xf[..cut].to_owned();
+                    xf = format!("{head}>{alignment}</xf>");
+                } else if let Some(close) = xf.rfind("</xf>") {
+                    xf.insert_str(close, &alignment);
+                }
+            }
+        }
+    }
+
+    if let Some(code) = &patch.number_format {
+        let formats = optional_collection_elements(&xml, "numFmts", "numFmt")?;
+        let existing_id = formats
+            .iter()
+            .find(|format| style_attr(format, "formatCode").as_deref() == Some(code.as_str()))
+            .and_then(|format| style_attr(format, "numFmtId"));
+        let id = match existing_id {
+            Some(id) => id,
+            None => {
+                let next_id = formats
+                    .iter()
+                    .filter_map(|format| style_attr(format, "numFmtId")?.parse::<u32>().ok())
+                    .max()
+                    .unwrap_or(163)
+                    .saturating_add(1)
+                    .max(164);
+                let element = format!(
+                    "<numFmt numFmtId=\"{next_id}\" formatCode=\"{}\"/>",
+                    style_escape(code)
+                );
+                xml = append_optional_collection(&xml, "numFmts", "numFmt", &[element], "<fonts")?;
+                next_id.to_string()
+            }
+        };
+        upsert_style_attr(&mut xf, "numFmtId", &id)?;
+        upsert_style_attr(&mut xf, "applyNumberFormat", "1")?;
+    }
+
+    let new_index = xfs.len() as u32;
+    xml = append_collection(&xml, "cellXfs", "xf", &[xf])?;
+    Ok((xml, new_index))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

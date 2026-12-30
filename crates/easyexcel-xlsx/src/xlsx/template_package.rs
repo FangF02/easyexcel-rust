@@ -16,7 +16,7 @@ use super::package::{relationship_part_name, resolve_target};
 use super::template_fill::{
     TemplateComment, TemplateHyperlink, TemplateHyperlinkType, TemplateImage, TemplateImageMovement,
 };
-use super::template_styles::{merge_compiled_styles, merge_compiled_styles_onto};
+use super::template_styles::{apply_style_patch, merge_compiled_styles, merge_compiled_styles_onto, StylePatch};
 use super::template_xml::{
     TemplateCellValue, TemplateMergeRange, append_sparse_rows, apply_column_widths,
     apply_freeze_panes, apply_full_calc_on_load, apply_header_footer, apply_merge_ranges,
@@ -541,6 +541,25 @@ impl OoxmlTemplatePackage {
         let updated = apply_freeze_panes(&xml, rows, cols)?;
         self.entry_mut(&path)?.bytes = updated.into_bytes();
         Ok(())
+    }
+
+    /// 以某格现有样式为底，改字体/填充/对齐/数字格式，得到新样式并应用到该格。
+    /// 返回新的 `cellXfs` 样式索引。
+    ///
+    /// # Errors
+    ///
+    /// 工作表/单元格不存在或 styles.xml 异常时返回错误。
+    pub fn patch_cell_style(&mut self, sheet_name: &str, cell: &str, patch: &StylePatch) -> Result<u32> {
+        let path = self.worksheet_path_by_name(sheet_name)?;
+        let sheet_xml = self.entry_xml(&path)?;
+        let base = u32::try_from(cell_style_index(&sheet_xml, cell).unwrap_or(0)).unwrap_or(0);
+        let styles_index = entry_index(&self.entries, STYLES_PATH)?;
+        let styles_xml = entry_string(&self.entries[styles_index])?;
+        let (new_styles, new_index) = apply_style_patch(&styles_xml, base, patch)?;
+        self.entries[styles_index].bytes = new_styles.into_bytes();
+        let updated_sheet = set_cell_style_index(&sheet_xml, cell, new_index)?;
+        self.entry_mut(&path)?.bytes = updated_sheet.into_bytes();
+        Ok(new_index)
     }
 
     /// Excel 语义的「插入工作表列」（xlsx）：`at_col`（0 基）及右侧的列右移

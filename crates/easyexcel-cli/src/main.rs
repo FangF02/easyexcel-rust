@@ -20,6 +20,7 @@ use easyexcel_model::model::{
 use easyexcel_xlsx::xlsx::template_xml::TemplateCellValue;
 use easyexcel_xlsx::OoxmlTemplatePackage;
 use easyexcel_xlsx::{TemplateComment, TemplateHyperlink, TemplateHyperlinkType, TemplateImage};
+use easyexcel_xlsx::xlsx::template_styles::StylePatch;
 use serde_json::{json, Map, Value};
 
 fn main() -> ExitCode {
@@ -529,6 +530,26 @@ fn patch_xlsx(src: &Path, dst: &Path, spec: &Path) -> Result<(), String> {
                 .ok_or_else(|| format!("styleCopies[{i}]: missing to"))?;
             pkg.copy_cell_styles(sheet, from, &to)
                 .map_err(|e| format!("styleCopies[{i}] ({sheet} {from}): {e}"))?;
+        }
+    }
+    if let Some(patches) = doc.get("stylePatches").and_then(Value::as_array) {
+        for (i, p) in patches.iter().enumerate() {
+            let sheet = p.get("sheet").and_then(Value::as_str).ok_or_else(|| format!("stylePatches[{i}]: missing sheet"))?;
+            let cell = p.get("cell").and_then(Value::as_str).ok_or_else(|| format!("stylePatches[{i}]: missing cell"))?;
+            let patch = StylePatch {
+                bold: p.get("bold").and_then(Value::as_bool),
+                italic: p.get("italic").and_then(Value::as_bool),
+                font_size: p.get("fontSize").and_then(Value::as_f64),
+                font_name: p.get("fontName").and_then(Value::as_str).map(str::to_owned),
+                font_color: p.get("fontColor").and_then(Value::as_str).map(str::to_owned),
+                fill_color: p.get("fillColor").and_then(Value::as_str).map(str::to_owned),
+                horizontal: p.get("horizontal").and_then(Value::as_str).map(str::to_owned),
+                vertical: p.get("vertical").and_then(Value::as_str).map(str::to_owned),
+                wrap_text: p.get("wrapText").and_then(Value::as_bool),
+                number_format: p.get("numberFormat").and_then(Value::as_str).map(str::to_owned),
+            };
+            pkg.patch_cell_style(sheet, cell, &patch)
+                .map_err(|e| format!("stylePatches[{i}] ({sheet}!{cell}): {e}"))?;
         }
     }
     if let Some(setups) = doc.get("pageSetup").and_then(Value::as_array) {
